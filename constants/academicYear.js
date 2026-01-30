@@ -1,13 +1,17 @@
 // Global academic year setting used for display mapping.
-// Baseline: Year 1 = 2025, Year 2 = 2024, Year 3 = 2023, Year 4 = 2022.
-let _currentAcademicYear = 2025;
+// FIXED MAPPING: Year 1 = 2025, Year 2 = 2024, Year 3 = 2023, Year 4 = 2022.
+// DO NOT CHANGE THIS VALUE - It is intentionally fixed to 2025.
+const _currentAcademicYear = 2025;
 
 // Getter function for current academic year (Mapping Base)
+// Always returns 2025 - this is a FIXED value
 export const getCurrentAcademicYear = () => _currentAcademicYear;
 
-// Update the academic year value
+// This function is deprecated and should not be used
+// The academic year is FIXED at 2025 and should not be changed
 export const setCurrentAcademicYear = (year) => {
-  _currentAcademicYear = year;
+  console.warn('⚠️ setCurrentAcademicYear is deprecated - Academic year is FIXED at 2025');
+  // Do nothing - prevent any changes to the academic year
 };
 
 /**

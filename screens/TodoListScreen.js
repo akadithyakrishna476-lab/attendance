@@ -30,6 +30,18 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 
 
+const resolveDeptCode = (raw) => {
+  if (!raw) return 'UNKNOWN';
+  const s = raw.toString().toUpperCase().trim();
+  if (s.includes('INFORMATION TECHNOLOGY') || s === 'IT') return 'IT';
+  if (s.includes('COMPUTER SCIENCE') || s === 'CSE' || s === 'CS') return 'CSE';
+  if (s.includes('ELECTRONICS') || s === 'ECE') return 'ECE';
+  if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
+  if (s.includes('CIVIL')) return 'CIVIL';
+  if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
+  return s;
+};
+
 const TodoListScreen = () => {
   const navigation = useNavigation();
   // Hardware back: go to previous screen if possible
@@ -69,12 +81,17 @@ const TodoListScreen = () => {
   const [showEditModal, setShowEditModal] = useState(false);
   const [editTaskTitle, setEditTaskTitle] = useState('');
 
+  // Sub-tasks State
+  const [newSubTasks, setNewSubTasks] = useState([]);
+  const [subTaskInput, setSubTaskInput] = useState('');
+
   useEffect(() => {
     loadUserStatus();
   }, []);
 
   const loadUserStatus = async () => {
     try {
+      setLoading(true);
       const user = auth.currentUser;
       if (!user) {
         console.warn('[TodoList] No authenticated user');
@@ -82,7 +99,7 @@ const TodoListScreen = () => {
         return;
       }
 
-      console.log('[TodoList] Checking status for UID:', user.uid);
+      console.log('[TodoList] Authenticated User Email:', user.email);
 
       // Check if faculty
       const facultyRef = doc(db, 'faculty', user.uid);
@@ -96,21 +113,23 @@ const TodoListScreen = () => {
         setFacultyId(user.uid);
         if (data.isStaffAdvisor && data.advisorJoiningYear) {
           setAdvisorJoiningYear(data.advisorJoiningYear);
-          setupRealtimeSubscriptions(user.uid, data.advisorJoiningYear);
+          const facultyDeptRaw = data.departmentId || data.department || data.departmentCode || 'UNKNOWN';
+          const facultyDept = resolveDeptCode(facultyDeptRaw);
+          setupRealtimeSubscriptions(user.uid, data.advisorJoiningYear, facultyDept);
         } else {
           console.warn('[TodoList] Faculty user is not a Staff Advisor or missing batch year');
           setLoading(false);
         }
       } else {
         // Check if Rep (in users collection)
-        const userRef = doc(db, 'users', user.uid);
-        const userSnap = await getDoc(userRef);
+        const userDocRef = doc(db, 'users', user.uid);
+        const userSnap = await getDoc(userDocRef);
 
         let uYear, uDept;
 
         if (userSnap.exists()) {
           const data = userSnap.data();
-          console.log('[TodoList] Detected User in users collection:', data);
+          console.log('[TodoList] Resolved Role: rep');
           setUserData(data);
           setUserRole('rep');
 
@@ -124,11 +143,15 @@ const TodoListScreen = () => {
             // Use stored year or own year
             const advYear = data.advisorJoiningYear || data.joiningYear;
             setAdvisorJoiningYear(advYear);
-            setupRealtimeSubscriptions(data.linkedStaffAdvisorId, advYear);
+            const repDeptRaw = data.departmentId || data.department || data.departmentCode || 'UNKNOWN';
+            const repDept = resolveDeptCode(repDeptRaw);
+            console.log('[TodoList] Using stored Advisor link. Year:', advYear, 'Dept:', repDept);
+            setupRealtimeSubscriptions(data.linkedStaffAdvisorId, advYear, repDept);
             return;
           }
         } else {
           setUserRole('rep');
+          console.log('[TodoList] Resolved Role: rep (user not in users collection, checking students)');
         }
 
         // Attempt 1: Try with Users collection data
@@ -169,8 +192,16 @@ const TodoListScreen = () => {
         }
 
         console.warn('[TodoList] Rep profile incomplete and no advisor found via fallback.');
-        setNoAdvisor(true);
-        setLoading(false);
+
+        // LAST RESORT: Try subscribing with whatever data we have
+        if (uYear && uDept) {
+          console.log('[TodoList] Subscribing with User Profile data as fallback.');
+          const resolvedDept = resolveDeptCode(uDept);
+          setupRealtimeSubscriptions(null, uYear, resolvedDept);
+        } else {
+          setNoAdvisor(true);
+          setLoading(false);
+        }
       }
     } catch (error) {
       console.error('[TodoList] Error in loadUserStatus:', error);
@@ -182,114 +213,149 @@ const TodoListScreen = () => {
     setMyDept(dept);
     console.log('[TodoList] Searching for Staff Advisor. Year:', joiningYear, 'Dept:', dept);
 
-    // Query 'faculty' collection directly by joining year to ensure we find them
-    // irrespective of 'isStaffAdvisor' flag which might be missing.
-    const facultyRef = collection(db, 'faculty');
     const targetYearStr = joiningYear.toString();
     const targetYearNum = parseInt(joiningYear);
 
-    console.log(`[TodoList] Querying faculty for advisorJoiningYear == "${targetYearStr}" OR ${targetYearNum}`);
+    try {
+      console.log('[TodoList] Finding advisor for Year:', targetYearStr, 'Dept:', dept);
+      const facultyRef = collection(db, 'faculty');
+      const qString = query(facultyRef, where('advisorJoiningYear', '==', targetYearStr));
+      const qNumber = !isNaN(targetYearNum) ? query(facultyRef, where('advisorJoiningYear', '==', targetYearNum)) : null;
 
-    // Run parallel queries for String and Number types
-    const qString = query(facultyRef, where('advisorJoiningYear', '==', targetYearStr));
-    const qNumber = !isNaN(targetYearNum) ? query(facultyRef, where('advisorJoiningYear', '==', targetYearNum)) : null;
+      const [snapString, snapNumber] = await Promise.all([
+        getDocs(qString),
+        qNumber ? getDocs(qNumber) : Promise.resolve({ docs: [] })
+      ]);
 
-    const [snapString, snapNumber] = await Promise.all([
-      getDocs(qString),
-      qNumber ? getDocs(qNumber) : Promise.resolve({ docs: [] })
-    ]);
+      // Merge results, removing duplicates by ID
+      const mergedDocs = [...snapString.docs, ...snapNumber.docs];
+      const uniqueDocsMap = new Map();
+      mergedDocs.forEach(d => uniqueDocsMap.set(d.id, d));
+      const facultySnapDocs = Array.from(uniqueDocsMap.values());
 
-    // Merge results, removing duplicates by ID
-    const mergedDocs = [...snapString.docs, ...snapNumber.docs];
-    const uniqueDocsMap = new Map();
-    mergedDocs.forEach(d => uniqueDocsMap.set(d.id, d));
-    const uniqueDocs = Array.from(uniqueDocsMap.values());
+      console.log(`[TodoList] Found ${facultySnapDocs.length} advisors in faculty collection.`);
 
-    console.log(`[TodoList] Found ${uniqueDocs.length} Faculty matches (String: ${snapString.size}, Number: ${snapNumber?.size || 0}).`);
-
-    // Use the unique merged docs for filtering
-    const facultySnapDocs = uniqueDocs;
-
-    const normalizeDept = (d) => {
-      if (!d) return '';
-      const s = d.toString().toUpperCase().trim();
-      // Map common abbreviations to full names
-      const map = {
-        'IT': 'INFORMATION TECHNOLOGY',
-        'CSE': 'COMPUTER SCIENCE',
-        'CS': 'COMPUTER SCIENCE',
-        'ECE': 'ELECTRONICS AND COMMUNICATION',
-        'EEE': 'ELECTRONICS AND ELECTRICAL',
-        'MECH': 'MECHANICAL ENGINEERING',
-        'CIVIL': 'CIVIL ENGINEERING',
-        'AIDS': 'ARTIFICIAL INTELLIGENCE'
+      const normalizeDept = (d) => {
+        if (!d) return '';
+        const s = d.toString().toUpperCase().trim();
+        // Map common abbreviations to full names
+        const map = {
+          'IT': 'INFORMATION TECHNOLOGY',
+          'CSE': 'COMPUTER SCIENCE',
+          'CS': 'COMPUTER SCIENCE',
+          'ECE': 'ELECTRONICS AND COMMUNICATION',
+          'EEE': 'ELECTRONICS AND ELECTRICAL',
+          'MECH': 'MECHANICAL ENGINEERING',
+          'CIVIL': 'CIVIL ENGINEERING',
+          'AIDS': 'ARTIFICIAL INTELLIGENCE'
+        };
+        return map[s] || s;
       };
-      return map[s] || s;
-    };
 
-    const targetDeptNorm = normalizeDept(dept);
-    console.log(`[TodoList] Target Dept Normalized: "${targetDeptNorm}"`);
+      const targetDeptNorm = normalizeDept(dept);
+      console.log(`[TodoList] Target Dept Normalized: "${targetDeptNorm}"`);
 
-    const matchingAdvisors = facultySnapDocs.filter(doc => {
-      const fData = doc.data();
-      const fDept = fData.departmentName || fData.department || fData.dept || fData.departmentId;
-      const fDeptNorm = normalizeDept(fDept);
+      const matchingAdvisors = facultySnapDocs.filter(doc => {
+        const fData = doc.data();
+        const fDept = fData.departmentName || fData.department || fData.dept || fData.departmentId;
+        const fDeptNorm = normalizeDept(fDept);
 
-      // Fuzzy matching for department
-      // We check if:
-      // 1. Exact match
-      // 2. Contains match (e.g. "Dept of IT" contains "IT")
-      const deptMatch = fDeptNorm === targetDeptNorm ||
-        (fDeptNorm && targetDeptNorm && (fDeptNorm.includes(targetDeptNorm) || targetDeptNorm.includes(fDeptNorm)));
+        // Fuzzy matching for department
+        const deptMatch = fDeptNorm === targetDeptNorm ||
+          (fDeptNorm && targetDeptNorm && (fDeptNorm.includes(targetDeptNorm) || targetDeptNorm.includes(fDeptNorm)));
 
-      console.log(`[TodoList] Checking Faculty: ${fData.name}, Dept: "${fDept}" -> Norm: "${fDeptNorm}". Match: ${deptMatch}`);
+        console.log(`[TodoList] Checking Faculty: ${fData.name}, Dept: "${fDept}" -> Norm: "${fDeptNorm}". Match: ${deptMatch}`);
 
-      return deptMatch;
-    });
+        return deptMatch;
+      });
 
-    if (matchingAdvisors.length > 0) {
-      const advisorDoc = matchingAdvisors[0];
-      const advisorData = advisorDoc.data();
 
-      console.log('[TodoList] Found advisor:', advisorData.name, 'ID:', advisorDoc.id);
+      if (matchingAdvisors.length > 0) {
+        const advisorDoc = matchingAdvisors[0];
+        const advisorData = advisorDoc.data();
+        const advisorYear = advisorData.advisorJoiningYear || advisorData.joiningYear;
 
-      setFacultyId(advisorDoc.id);
-      setAdvisorName(advisorData.name || 'Staff Advisor');
-      setAdvisorDept(advisorData.departmentName || 'Unknown Dept');
-      setAdvisorJoiningYear(advisorData.advisorJoiningYear || advisorData.joiningYear); // Ensure we set the correct year
+        console.log('[TodoList] Found advisor in faculty:', advisorData.name, 'ID:', advisorDoc.id);
 
-      // Subscribe to the tasks
-      setupRealtimeSubscriptions(advisorDoc.id, advisorData.advisorJoiningYear || advisorData.joiningYear);
+        setFacultyId(advisorDoc.id);
+        setAdvisorName(advisorData.name || 'Staff Advisor');
+        setAdvisorDept(advisorData.departmentName || 'Unknown Dept');
+        setAdvisorJoiningYear(advisorYear);
 
-      setNoAdvisor(false);
-      return true;
+        const resolvedDept = resolveDeptCode(dept);
+        setupRealtimeSubscriptions(advisorDoc.id, advisorYear, resolvedDept);
+        setNoAdvisor(false);
+        return true;
+      }
+
+      // Attempt 2: Search 'staffAdvisors' collection
+      console.log('[TodoList] Checking staffAdvisors collection...');
+      const saRef = collection(db, 'staffAdvisors');
+      const saSnap = await getDocs(query(saRef, where('isStaffAdvisor', '==', true)));
+
+      const saMatch = saSnap.docs.find(d => {
+        const dData = d.data();
+        const dYear = dData.joiningYear;
+        const dDept = dData.departmentId || dData.departmentName || dData.department || '';
+        const dDeptCode = resolveDeptCode(dDept);
+        const targetDeptCode = resolveDeptCode(dept);
+
+        return dYear?.toString() === targetYearStr && dDeptCode === targetDeptCode;
+      });
+
+      if (saMatch) {
+        const saData = saMatch.data();
+        console.log('[TodoList] Found advisor in staffAdvisors:', saData.advisorName);
+
+        setFacultyId(saMatch.id);
+        setAdvisorName(saData.advisorName || 'Staff Advisor');
+        setAdvisorDept(saData.departmentName || 'Unknown Dept');
+        setAdvisorJoiningYear(saData.joiningYear);
+
+        const resolvedDept = resolveDeptCode(dept);
+        setupRealtimeSubscriptions(saMatch.id, saData.joiningYear, resolvedDept);
+        setNoAdvisor(false);
+        return true;
+      }
+
+      console.warn('[TodoList] No matching Staff Advisor found.');
+
+      if (setError) {
+        setNoAdvisor(true);
+        setLoading(false);
+      }
+
+      return false;
+    } catch (error) {
+      console.error('[TodoList] Error in findAdvisor:', error);
+      if (setError) {
+        setNoAdvisor(true);
+        setLoading(false);
+      }
+      return false;
     }
-
-    console.warn('[TodoList] No matching Staff Advisor found in faculty collection.');
-
-    if (setError) {
-      setNoAdvisor(true);
-      setLoading(false);
-    }
-
-    return false;
   };
 
-  const setupRealtimeSubscriptions = (fId, year) => {
-    console.log('[TodoList] Subscribing to tasks for Advisor:', fId, 'Year:', year);
+  const setupRealtimeSubscriptions = (fId, year, dept) => {
+    console.log('[TodoList] Subscribing to tasks for Advisor:', fId, 'Year:', year, 'Dept:', dept);
 
-    // Get department from userData to construct hierarchical path - prioritize departmentId
-    const dept = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
-    const deptDoc = `department_${dept}`;
-    const yearSubcol = `year_${year}`;
+    // Use the passed department parameter or fall back to userData
+    const deptRaw = dept || userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+    const departmentCode = resolveDeptCode(deptRaw);
+    const deptDoc = `department_${departmentCode}`;
+    // Ensure year is converted to string for consistent path construction
+    const yearValue = year ? year.toString() : 'UNKNOWN';
+    const yearSubcol = `year_${yearValue}`;
 
-    console.log('[TodoList] Subscribing to todos:', deptDoc, '/', yearSubcol);
+    console.log('[TodoList] DEBUG PATH: todos /', deptDoc, '/', yearSubcol);
+    console.log('[TodoList] Current Role:', userRole, 'UID:', auth.currentUser?.uid);
 
     // Query hierarchical structure
     const tasksRef = collection(db, 'todos', deptDoc, yearSubcol);
 
     const unsubscribe = onSnapshot(tasksRef, (snap) => {
-      console.log(`[TodoList] Snapshot received. Found ${snap.size} tasks.`);
+      console.log(`[TodoList] Snapshot received for path: todos/${deptDoc}/${yearSubcol}`);
+      console.log(`[TodoList] Found ${snap.size} tasks in Firestore.`);
 
       const tasksList = snap.docs
         .map(doc => {
@@ -321,14 +387,17 @@ const TodoListScreen = () => {
     }
 
     try {
-      const dept = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
-      const deptDoc = `department_${dept}`;
-      const yearSubcol = `year_${advisorJoiningYear}`;
+      const deptRaw = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+      const departmentCode = resolveDeptCode(deptRaw);
+      const deptDoc = `department_${departmentCode}`;
+      const yearValue = advisorJoiningYear ? advisorJoiningYear.toString() : 'UNKNOWN';
+      const yearSubcol = `year_${yearValue}`;
 
       await addDoc(collection(db, 'todos', deptDoc, yearSubcol), {
         title: newTaskTitle.trim(),
-        description: '',
+        subTasks: newSubTasks,
         status: 'pending',
+        lockedByAdvisor: false,
         createdBy: auth.currentUser?.uid,
         completedBy: null,
         createdAt: serverTimestamp(),
@@ -336,6 +405,8 @@ const TodoListScreen = () => {
       });
 
       setNewTaskTitle('');
+      setNewSubTasks([]);
+      setSubTaskInput('');
       setShowAddModal(false);
     } catch (error) {
       console.error('Error adding task:', error);
@@ -343,9 +414,23 @@ const TodoListScreen = () => {
     }
   };
 
+  const addSubTask = () => {
+    if (!subTaskInput.trim()) return;
+    setNewSubTasks([...newSubTasks, { title: subTaskInput.trim(), completed: false }]);
+    setSubTaskInput('');
+  };
+
+  const removeSubTask = (index) => {
+    const updated = [...newSubTasks];
+    updated.splice(index, 1);
+    setNewSubTasks(updated);
+  };
+
   const handleEditTask = (task) => {
     setEditingTask(task);
     setEditTaskTitle(task.title);
+    setNewSubTasks(task.subTasks || []);
+    setSubTaskInput('');
     setShowEditModal(true);
   };
 
@@ -359,11 +444,14 @@ const TodoListScreen = () => {
       const taskRef = doc(db, 'todos', editingTask.deptDoc, editingTask.yearSubcol, editingTask.id);
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
+        subTasks: newSubTasks,
         updatedAt: serverTimestamp()
       });
 
       setShowEditModal(false);
       setEditingTask(null);
+      setNewSubTasks([]);
+      setSubTaskInput('');
       Alert.alert('Success', 'Task updated successfully');
     } catch (error) {
       console.error('Error updating task:', error);
@@ -372,11 +460,11 @@ const TodoListScreen = () => {
   };
 
   const handleToggleTask = async (task) => {
-    // Permission check: Reps cannot untick tasks completed by faculty
-    if (userRole === 'rep' && task.completed && task.completedBy === 'faculty') {
+    // Permission check for Class Reps
+    if (userRole === 'rep' && task.lockedByAdvisor) {
       Alert.alert(
-        'Permission Denied',
-        'This task was marked as completed by your Staff Advisor and cannot be changed.'
+        'Task Locked',
+        'This task has been marked as completed and locked by your Staff Advisor.'
       );
       return;
     }
@@ -384,19 +472,105 @@ const TodoListScreen = () => {
     try {
       const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
       const newStatus = task.completed ? 'pending' : 'completed';
-      console.log(`[TodoList] Toggling task: ${task.id} to ${newStatus}`);
-      await updateDoc(taskRef, {
+
+      const updatedSubTasks = task.subTasks
+        ? task.subTasks.map((st) => ({
+          ...st,
+          completed: newStatus === 'completed' ? true : st.completed,
+        }))
+        : [];
+
+      const updateData = {
         status: newStatus,
+        subTasks: updatedSubTasks,
         completedBy: newStatus === 'completed' ? userRole : null,
         completedAt: newStatus === 'completed' ? serverTimestamp() : null,
-        updatedAt: serverTimestamp()
-      });
+        updatedAt: serverTimestamp(),
+      };
+
+      // If Faculty is toggling, also update the lock status
+      if (userRole === 'faculty') {
+        updateData.lockedByAdvisor = newStatus === 'completed';
+      }
+
+      await updateDoc(taskRef, updateData);
     } catch (error) {
       console.error('Error updating task status:', error);
     }
   };
 
-  const handleDeleteTask = (id) => {
+  const handleToggleSubTask = async (task, subTaskIndex) => {
+    // Permission check for Class Reps
+    if (userRole === 'rep' && task.lockedByAdvisor) {
+      Alert.alert(
+        'Task Locked',
+        'This task is locked by your Staff Advisor. Please contact them to make changes.'
+      );
+      return;
+    }
+
+    try {
+      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const updatedSubTasks = [...(task.subTasks || [])];
+      updatedSubTasks[subTaskIndex] = {
+        ...updatedSubTasks[subTaskIndex],
+        completed: !updatedSubTasks[subTaskIndex].completed,
+      };
+
+      await updateDoc(taskRef, {
+        subTasks: updatedSubTasks,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      console.error('Error toggling subtask:', error);
+    }
+  };
+
+  const handleDeleteSubTask = async (task, subTaskIndex) => {
+    // Permission check: Only faculty can delete sub-tasks
+    if (userRole !== 'faculty') {
+      Alert.alert('Permission Denied', 'Only Staff Advisors can delete checklist items.');
+      return;
+    }
+
+    // Permission check: Faculty cannot delete sub-tasks if the main task is completed by them
+    if (task.completed && task.completedBy === 'faculty') {
+      Alert.alert(
+        'Cannot Delete',
+        'Cannot delete checklist items from a completed task. Please mark the task as pending first.'
+      );
+      return;
+    }
+
+    Alert.alert(
+      'Delete Checklist Item',
+      'Are you sure you want to delete this checklist item?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          onPress: async () => {
+            try {
+              const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+              const updatedSubTasks = [...(task.subTasks || [])];
+              updatedSubTasks.splice(subTaskIndex, 1);
+
+              await updateDoc(taskRef, {
+                subTasks: updatedSubTasks,
+                updatedAt: serverTimestamp()
+              });
+            } catch (error) {
+              console.error('Error deleting subtask:', error);
+              Alert.alert('Error', 'Failed to delete checklist item');
+            }
+          },
+          style: 'destructive',
+        },
+      ]
+    );
+  };
+
+  const handleDeleteTask = (task) => {
     if (userRole !== 'faculty') {
       Alert.alert('Permission Denied', 'Only Staff Advisors can delete tasks.');
       return;
@@ -410,7 +584,7 @@ const TodoListScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              await deleteDoc(doc(db, 'todos', editingTask.deptDoc, editingTask.yearSubcol, id));
+              await deleteDoc(doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id));
             } catch (error) {
               console.error('Error deleting task:', error);
               Alert.alert('Error', 'Failed to delete task');
@@ -465,10 +639,41 @@ const TodoListScreen = () => {
             style={[
               styles.taskTitle,
               item.completed && styles.taskTitleCompleted,
+              userRole === 'rep' && item.lockedByAdvisor && { color: '#95a5a6' }
             ]}
           >
-            {item.title}
+            {item.title} {userRole === 'rep' && item.lockedByAdvisor && <Ionicons name="lock-closed" size={14} color="#bdc3c7" />}
           </Text>
+          {/* Sub-tasks Section */}
+          {item.subTasks && item.subTasks.length > 0 && (
+            <View style={styles.subTasksList}>
+              {item.subTasks.map((st, idx) => (
+                <View key={idx} style={styles.subTaskItemContainer}>
+                  <TouchableOpacity
+                    style={styles.subTaskItem}
+                    onPress={() => handleToggleSubTask(item, idx)}
+                  >
+                    <Ionicons
+                      name={st.completed ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={18}
+                      color={st.completed ? '#2ecc71' : '#bdc3c7'}
+                    />
+                    <Text style={[styles.subTaskText, st.completed && styles.taskTitleCompleted]}>
+                      {st.title}
+                    </Text>
+                  </TouchableOpacity>
+                  {userRole === 'faculty' && (
+                    <TouchableOpacity
+                      style={styles.subTaskDeleteButton}
+                      onPress={() => handleDeleteSubTask(item, idx)}
+                    >
+                      <Ionicons name="trash" size={16} color="#e74c3c" />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ))}
+            </View>
+          )}
         </View>
       </TouchableOpacity>
 
@@ -482,7 +687,7 @@ const TodoListScreen = () => {
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.actionButton}
-            onPress={() => handleDeleteTask(item.id)}
+            onPress={() => handleDeleteTask(item)}
           >
             <Ionicons name="trash" size={20} color="#e74c3c" />
           </TouchableOpacity>
@@ -510,7 +715,12 @@ const TodoListScreen = () => {
             </View>
             {userRole === 'faculty' && (
               <TouchableOpacity
-                onPress={() => setShowAddModal(true)}
+                onPress={() => {
+                  setNewTaskTitle('');
+                  setNewSubTasks([]);
+                  setSubTaskInput('');
+                  setShowAddModal(true);
+                }}
                 style={{ marginLeft: 15 }}
               >
                 <Ionicons name="add-circle" size={32} color="#fff" />
@@ -518,7 +728,7 @@ const TodoListScreen = () => {
             )}
           </View>
         </View>
-        <Text style={styles.todoHeaderText}>Todo</Text>
+        <Text style={styles.todoHeaderText}>Todo List</Text>
         {userRole === 'rep' && advisorName && (
           <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 12, marginTop: 4 }}>
             Advisor: {advisorName} ({advisorJoiningYear})
@@ -595,11 +805,33 @@ const TodoListScreen = () => {
               placeholderTextColor="#bdc3c7"
             />
 
-            <TouchableOpacity
-              style={styles.submitButton}
-              onPress={handleAddTask}
-            >
-              <Text style={styles.submitButtonText}>Add Task</Text>
+            <Text style={styles.inputLabel}>Checklist Items</Text>
+            <View style={styles.subTaskInputRow}>
+              <TextInput
+                style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                placeholder="Add sub-task..."
+                value={subTaskInput}
+                onChangeText={setSubTaskInput}
+              />
+              <TouchableOpacity style={styles.addSubBtn} onPress={addSubTask}>
+                <Ionicons name="add" size={24} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={styles.subTaskListDraft}>
+              {newSubTasks.map((st, idx) => (
+                <View key={idx} style={styles.subTaskItemDraft}>
+                  <Ionicons name="ellipse-outline" size={16} color="#bdc3c7" />
+                  <Text style={styles.subTaskTextDraft}>{st.title}</Text>
+                  <TouchableOpacity onPress={() => removeSubTask(idx)}>
+                    <Ionicons name="close-circle" size={20} color="#e74c3c" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+
+            <TouchableOpacity style={styles.submitButton} onPress={handleAddTask}>
+              <Text style={styles.submitButtonText}>Create Task</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -628,35 +860,57 @@ const TodoListScreen = () => {
               placeholderTextColor="#bdc3c7"
             />
 
-            <TouchableOpacity
-              style={styles.submitButton}
-              onPress={handleUpdateTask}
-            >
-              <Text style={styles.submitButtonText}>Update Task</Text>
+            <Text style={styles.inputLabel}>Checklist Items</Text>
+            <View style={styles.subTaskInputRow}>
+              <TextInput
+                style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                placeholder="Add checklist item..."
+                value={subTaskInput}
+                onChangeText={setSubTaskInput}
+              />
+              <TouchableOpacity style={styles.addSubBtn} onPress={addSubTask}>
+                <Ionicons name="add" size={24} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={styles.subTaskListDraft}>
+              {newSubTasks.map((st, idx) => (
+                <View key={idx} style={styles.subTaskItemDraft}>
+                  <Ionicons name={st.completed ? "checkmark-circle" : "ellipse-outline"} size={16} color={st.completed ? "#2ecc71" : "#bdc3c7"} />
+                  <Text style={[styles.subTaskTextDraft, st.completed && { textDecorationLine: 'line-through', color: '#bdc3c7' }]}>{st.title}</Text>
+                  <TouchableOpacity onPress={() => removeSubTask(idx)}>
+                    <Ionicons name="close-circle" size={20} color="#e74c3c" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+
+            <TouchableOpacity style={styles.submitButton} onPress={handleUpdateTask}>
+              <Text style={styles.submitButtonText}>Save Changes</Text>
             </TouchableOpacity>
           </View>
         </View>
       </Modal>
-    </SafeAreaView >
+    </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#2a837c',
+    backgroundColor: '#0f5f73',
   },
   todoHeader: {
-    backgroundColor: '#2a837c',
-    paddingTop: 50,
-    paddingBottom: 30,
+    backgroundColor: '#0f5f73',
+    paddingTop: 14,
+    paddingBottom: 24,
     paddingHorizontal: 20,
   },
   todoHeaderTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 20,
+    marginBottom: 16,
   },
   backButton: {
     flexDirection: 'row',
@@ -670,7 +924,7 @@ const styles = StyleSheet.create({
   todoHeaderIcons: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.2)',
+    backgroundColor: 'rgba(255,255,255,0.1)',
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 12,
@@ -681,40 +935,51 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   todoHeaderText: {
-    fontSize: 32,
+    fontSize: 28,
     fontWeight: 'bold',
     color: '#fff',
   },
   todoListContainer: {
     flex: 1,
-    backgroundColor: '#2a837c',
-    paddingHorizontal: 10,
+    backgroundColor: '#f8f9fa',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingTop: 20,
+    paddingHorizontal: 16,
   },
   statsRowRefined: {
-    paddingHorizontal: 10,
-    paddingBottom: 15,
+    marginBottom: 16,
+    paddingHorizontal: 4,
   },
   statRefinedText: {
-    color: 'rgba(255,255,255,0.8)',
+    color: '#7f8c8d',
     fontSize: 14,
-    fontWeight: '500',
+    fontWeight: '600',
+  },
+  scrollContent: {
+    paddingBottom: 40,
   },
   taskItemContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
     backgroundColor: '#fff',
-    borderRadius: 8,
-    marginBottom: 1,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
+    borderRadius: 14,
+    marginBottom: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 5,
+    elevation: 2,
+    borderWidth: 1,
+    borderColor: '#f0f0f0',
   },
   taskItem: {
     flex: 1,
     flexDirection: 'row',
-    alignItems: 'center',
+    padding: 16,
+    alignItems: 'flex-start',
   },
   taskCheckmark: {
-    marginRight: 15,
+    marginTop: 2,
+    marginRight: 12,
   },
   taskContent: {
     flex: 1,
@@ -722,102 +987,163 @@ const styles = StyleSheet.create({
   taskTitle: {
     fontSize: 16,
     color: '#2c3e50',
-    fontWeight: '500',
+    fontWeight: '600',
+    lineHeight: 22,
   },
   taskTitleCompleted: {
     textDecorationLine: 'line-through',
-    color: '#bdc3c7',
+    color: '#95a5a6',
   },
   taskItemCompleted: {
-    backgroundColor: '#f9fbfb',
+    backgroundColor: '#f8f9fa',
   },
   taskActions: {
     flexDirection: 'row',
     alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingBottom: 12,
+    justifyContent: 'flex-end',
+    borderTopWidth: 1,
+    borderTopColor: '#f9f9f9',
+    marginTop: 4,
+    paddingTop: 8,
   },
   actionButton: {
     padding: 8,
-    marginLeft: 4,
+    marginLeft: 8,
+    backgroundColor: '#f8f9fa',
+    borderRadius: 8,
   },
-  fabButton: {
-    position: 'absolute',
-    bottom: 30,
-    right: 30,
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: '#f39c12',
+  subTasksList: {
+    marginTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#f5f5f5',
+    paddingTop: 8,
+  },
+  subTaskItemContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 6,
+  },
+  subTaskItem: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  subTaskText: {
+    fontSize: 14,
+    color: '#576574',
+    marginLeft: 10,
+  },
+  subTaskDeleteButton: {
+    padding: 6,
+  },
+  emptyState: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 80,
+  },
+  emptyStateText: {
+    fontSize: 15,
+    color: '#95a5a6',
+    marginTop: 16,
+    textAlign: 'center',
+    lineHeight: 22,
+    paddingHorizontal: 40,
+  },
+  centerContainer: {
+    flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'flex-end',
   },
   modalContent: {
-    backgroundColor: '#ffffff',
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-    paddingVertical: 20,
-    paddingHorizontal: 16,
+    backgroundColor: '#fff',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 24,
+    maxHeight: '90%',
   },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: 20,
   },
   modalTitle: {
-    fontSize: 18,
-    fontWeight: '700',
+    fontSize: 20,
+    fontWeight: 'bold',
     color: '#2c3e50',
+  },
+  inputLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#34495e',
+    marginBottom: 8,
+    marginTop: 12,
   },
   input: {
+    backgroundColor: '#f8f9fa',
+    borderRadius: 12,
+    padding: 14,
+    fontSize: 15,
+    color: '#2c3e50',
+    marginBottom: 16,
     borderWidth: 1,
-    borderColor: '#ecf0f1',
-    borderRadius: 8,
-    padding: 12,
+    borderColor: '#eee',
+  },
+  subTaskInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
     marginBottom: 12,
+  },
+  addSubBtn: {
+    backgroundColor: '#0f5f73',
+    width: 48,
+    height: 48,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginLeft: 10,
+  },
+  subTaskListDraft: {
+    maxHeight: 200,
+    marginBottom: 20,
+  },
+  subTaskItemDraft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#f8f9fa',
+    padding: 12,
+    borderRadius: 10,
+    marginBottom: 8,
+  },
+  subTaskTextDraft: {
+    flex: 1,
     fontSize: 14,
     color: '#2c3e50',
+    marginLeft: 10,
   },
   submitButton: {
-    backgroundColor: '#2a837c',
-    borderRadius: 8,
-    paddingVertical: 14,
+    backgroundColor: '#0f5f73',
+    borderRadius: 14,
+    padding: 16,
     alignItems: 'center',
-    marginTop: 12,
+    shadowColor: '#0f5f73',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 4,
   },
   submitButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#ffffff',
-  },
-  emptyState: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 100,
-  },
-  emptyStateText: {
+    color: '#fff',
     fontSize: 16,
-    color: 'rgba(255,255,255,0.6)',
-    marginTop: 12,
-    textAlign: 'center',
-  },
-  centerContainer: {
-    flex: 1,
-    backgroundColor: '#2a837c',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  scrollContent: {
-    paddingBottom: 100,
+    fontWeight: '700',
   },
 });
 

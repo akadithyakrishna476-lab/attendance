@@ -29,18 +29,75 @@ const CRDashboard = () => {
     init();
   }, []);
 
-  // Refresh CR year whenever screen is focused (e.g., after promotion)
+  // Refresh CR profile and advisor details every time the screen is revisited
   useFocusEffect(
     useCallback(() => {
-      const refreshData = async () => {
-        const authUid = await AsyncStorage.getItem('authUid') || auth.currentUser?.uid;
+      const refreshAll = async () => {
+        const authUid = auth.currentUser?.uid || await AsyncStorage.getItem('authUid');
         if (authUid) {
-          await syncCRProfileWithFirestore(authUid);
+          // 1. Refresh profile (Year, Dept, etc.)
+          const updatedProfile = await syncCRProfileWithFirestore(authUid);
+
+          // 2. Fetch/Refresh Advisor Details from Firestore (Fix for disappearing name)
+          await fetchAdvisorDetails(authUid, updatedProfile);
         }
       };
-      refreshData();
+      refreshAll();
     }, [])
   );
+
+  const fetchAdvisorDetails = async (uid, currentProfile) => {
+    try {
+      console.log('📡 Fetching Advisor details for focus refresh...');
+
+      // User requested path: classReps/{repId} -> advisorId
+      const repDocRef = doc(db, 'classReps', uid);
+      const repSnap = await getDoc(repDocRef);
+
+      let advisorId = null;
+      if (repSnap.exists()) {
+        advisorId = repSnap.data().advisorId;
+      }
+
+      // Secondary path: if not in classReps, check users collection (common fallback)
+      if (!advisorId) {
+        const userDocRef = doc(db, 'users', uid);
+        const userSnap = await getDoc(userDocRef);
+        if (userSnap.exists()) {
+          advisorId = userSnap.data().linkedStaffAdvisorId || userSnap.data().advisorId;
+        }
+      }
+
+      if (advisorId) {
+        console.log('🔍 Found Advisor ID:', advisorId);
+        const advisorRef = doc(db, 'staffAdvisors', advisorId);
+        const advisorSnap = await getDoc(advisorRef);
+
+        if (advisorSnap.exists()) {
+          const advisorData = advisorSnap.data();
+          const adName = advisorData.advisorName || advisorData.name || advisorData.facultyName || 'Staff Advisor';
+
+          console.log('✅ Resolved Advisor Name:', adName);
+
+          // Update state using functional update to keep other profile data
+          setCRData(prev => {
+            const newData = { ...prev, advisorName: adName };
+            // Sync with storage as well
+            AsyncStorage.setItem('crData', JSON.stringify(newData)).catch(() => { });
+            return newData;
+          });
+          return;
+        }
+      }
+
+      // If direct paths fail, use the thorough search logic if profile is available
+      if (currentProfile) {
+        await syncWithAdvisor(currentProfile);
+      }
+    } catch (error) {
+      console.error('❌ Error in fetchAdvisorDetails:', error);
+    }
+  };
 
   const loadCRData = async () => {
     try {
@@ -54,18 +111,18 @@ const CRDashboard = () => {
       }
 
       // 1. Sync from Profile (Cached Source)
+      let updatedCRData = null;
       if (authUid) {
-        await syncCRProfileWithFirestore(authUid);
+        updatedCRData = await syncCRProfileWithFirestore(authUid);
       }
 
-      // 2. ALWAYS verify assignment (Live Source of Truth)
-      // This overcomes issues where users doc might be stale after promotion
-      const currentData = crData || (storedCRData ? JSON.parse(storedCRData) : null);
+      // 2. Use the UPDATED data from syncCRProfileWithFirestore
+      const currentData = updatedCRData || (storedCRData ? JSON.parse(storedCRData) : null);
       if (currentData?.studentId && currentData?.departmentId) {
         await fetchCurrentYearFromFirestore(currentData.studentId, currentData.departmentId);
       }
 
-      // 3. Sync Advisor
+      // 3. Sync Advisor with the UPDATED data
       if (currentData) {
         await syncWithAdvisor(currentData);
       }
@@ -77,6 +134,7 @@ const CRDashboard = () => {
   /**
    * Syncs the CR profile with the users collection and official student record.
    * This ensures the dashboard always shows the live academic year.
+   * @returns {Object} Updated CR data
    */
   const syncCRProfileWithFirestore = async (uid) => {
     try {
@@ -89,6 +147,8 @@ const CRDashboard = () => {
 
         let liveCurrentYear = parseInt(userData.currentYear || userData.year_level || 1, 10);
         let liveJoiningYear = parseInt(userData.joiningYear, 10);
+
+        let liveDeptName = userData.departmentName || userData.department || '';
 
         // EXTRA SECURITY: Cross-reference with the actual student record (Single Source of Truth)
         if (email) {
@@ -113,6 +173,10 @@ const CRDashboard = () => {
               if (studentJoiningYear && !isNaN(studentJoiningYear)) {
                 liveJoiningYear = studentJoiningYear;
               }
+
+              if (studentData.departmentName && !liveDeptName) {
+                liveDeptName = studentData.departmentName;
+              }
             }
           } catch (e) {
             console.warn('⚠️ Student record cross-reference failed', e.message);
@@ -125,18 +189,30 @@ const CRDashboard = () => {
           currentYear: liveCurrentYear,
           joiningYear: liveJoiningYear || 2023, // Fallback if still missing, or take from user input
           departmentId: userData.departmentId || userData.departmentCode,
-          departmentName: userData.departmentName,
+          departmentName: liveDeptName,
           studentId: userData.studentId || userData.linkedStudentId,
         };
 
-        setCRData(updatedData);
+        // Use functional set to preserve advisorName if it's already there
+        setCRData(prev => ({
+          ...prev,
+          ...updatedData,
+          advisorName: updatedData.advisorName || prev?.advisorName
+        }));
         setUserName(userData.name || 'Class Representative');
 
-        // Update AsyncStorage to prevent stale data on next load
-        await AsyncStorage.setItem('crData', JSON.stringify(updatedData));
+        // Update AsyncStorage with merged data
+        const stored = await AsyncStorage.getItem('crData');
+        const parsed = stored ? JSON.parse(stored) : {};
+        const merged = { ...parsed, ...updatedData };
+        await AsyncStorage.setItem('crData', JSON.stringify(merged));
+
+        return merged;
       }
+      return null;
     } catch (error) {
       console.error('Error syncing profile:', error);
+      return null;
     }
   };
 
@@ -147,52 +223,160 @@ const CRDashboard = () => {
    * 3. ADD/UPDATE self in Advisor's advisedReps array
    */
   const syncWithAdvisor = async (crProfile) => {
-    if (!crProfile || !crProfile.joiningYear || !crProfile.departmentId) return;
+    if (!crProfile || (!crProfile.joiningYear && !crProfile.currentYear) || !crProfile.departmentId) return;
 
     try {
-      const { joiningYear, departmentId, studentId, name } = crProfile;
-      const targetYear = joiningYear.toString();
-      // departmentId might be 'IT', 'CSE' etc.
+      const { joiningYear, departmentId, studentId, name, departmentName } = crProfile;
+      const targetYearInt = parseInt(joiningYear);
+      const targetYearStr = targetYearInt?.toString() || joiningYear?.toString();
 
-      const q = query(
+      const deptCode = (departmentId || '').toUpperCase().trim();
+      const deptNameStr = (departmentName || '').toUpperCase().trim();
+
+      console.log(`[CRDashboard] Syncing: Year=${targetYearStr}, DeptID=${deptCode}, DeptName=${deptNameStr}`);
+
+      // 1. Resolve Department Short Code (Single Source of Truth)
+      let resolvedCode = deptCode;
+      if (deptCode.includes('INFORMATION TECHNOLOGY') || deptNameStr.includes('INFORMATION TECHNOLOGY')) resolvedCode = 'IT';
+      else if (deptCode.includes('COMPUTER SCIENCE') || deptNameStr.includes('COMPUTER SCIENCE')) resolvedCode = 'CSE';
+      else if (deptCode.includes('ELECTRONICS') || deptNameStr.includes('ELECTRONICS')) resolvedCode = 'ECE';
+      else if (deptCode.includes('MECHANICAL') || deptNameStr.includes('MECHANICAL')) resolvedCode = 'MECH';
+      else if (deptCode.includes('CIVIL') || deptNameStr.includes('CIVIL')) resolvedCode = 'CIVIL';
+      else if (deptCode.includes('ELECTRICAL') || deptNameStr.includes('ELECTRICAL')) resolvedCode = 'EEE';
+
+      // 2. Prepare variations for searching
+      const deptVariations = [...new Set([resolvedCode, deptCode, deptNameStr])].filter(v => v);
+      const uniqueDepts = deptVariations.map(v => v.toUpperCase());
+
+      console.log(`[CRDashboard] Searching for advisor with depts:`, uniqueDepts);
+
+      // 3. Search Strategy 1: Find any advisor who ALREADY has this CR listed
+      let advisorDoc = null;
+      let advisorData = null;
+      const myId = auth.currentUser?.uid || studentId;
+      const myEmail = (crProfile.email || '').toLowerCase().trim();
+
+      const saQuery = query(
         collection(db, 'staffAdvisors'),
-        where('joiningYear', '==', targetYear),
-        where('departmentId', '==', departmentId),
         where('isStaffAdvisor', '==', true)
       );
 
-      const snap = await getDocs(q);
+      const saSnap = await getDocs(saQuery);
+      console.log(`[CRDashboard] Checking ${saSnap.docs.length} advisors for existing link...`);
 
-      if (!snap.empty) {
-        const advisorDoc = snap.docs[0];
-        const advisorData = advisorDoc.data();
-        console.log('[CRDashboard] Found Staff Advisor:', advisorData.advisorName);
+      // First pass: Check for explicit inclusion in advisedReps
+      const explicitMatch = saSnap.docs.find(d => {
+        const dData = d.data();
+        const reps = dData.advisedReps || [];
+        return reps.some(r => r.repId === myId || (r.email && r.email.toLowerCase().trim() === myEmail));
+      });
 
-        // Update local state
-        setCRData(prev => ({ ...prev, advisorName: advisorData.advisorName }));
+      if (explicitMatch) {
+        console.log('[CRDashboard] Found explicit link in advisedReps');
+        advisorDoc = explicitMatch;
+        advisorData = explicitMatch.data();
+      } else {
+        // Second pass: Find by matching Year + Department criteria
+        console.log('[CRDashboard] No explicit link found, searching by Dept/Year criteria...');
+        const criteriaMatch = saSnap.docs.find(d => {
+          const dData = d.data();
+          const dYear = dData.joiningYear;
+          const dDept = (dData.departmentId || dData.departmentName || dData.department || '').toUpperCase().trim();
 
-        // 3. Register self in Advisor's list if missing
-        const currentReps = advisorData.advisedReps || [];
-        const myId = auth.currentUser?.uid; // Use auth UID as primary repId if possible, or studentId
+          const yearMatches = (dYear?.toString() === targetYearStr);
+          const deptMatches = uniqueDepts.includes(dDept);
+          return yearMatches && deptMatches;
+        });
 
-        const isAlreadyListed = currentReps.some(r => r.repId === myId || r.repId === studentId);
+        if (criteriaMatch) {
+          advisorDoc = criteriaMatch;
+          advisorData = criteriaMatch.data();
+        } else {
+          // Third Strategy: Check faculty collection as a last resort
+          console.log('[CRDashboard] Checking faculty collection for matching criteria...');
+          const facultySnap = await getDocs(query(collection(db, 'faculty'), where('isStaffAdvisor', '==', true)));
+          const facultyMatch = facultySnap.docs.find(d => {
+            const dData = d.data();
+            // Check advisorJoiningYear for staff advisors
+            const dYear = dData.advisorJoiningYear || dData.joiningYear;
+            const dDept = (dData.departmentId || dData.departmentName || dData.department || '').toUpperCase().trim();
+            return (dYear?.toString() === targetYearStr) && uniqueDepts.includes(dDept);
+          });
 
-        if (!isAlreadyListed) {
-          const newRepEntry = {
-            repId: myId || studentId || 'unknown',
-            repName: name,
-            joiningYear: joiningYear,
-            departmentId: departmentId,
-            role: 'CR'
-          };
+          if (facultyMatch) {
+            advisorDoc = facultyMatch;
+            advisorData = facultyMatch.data();
+          }
+        }
+      }
 
-          const updatedReps = [...currentReps, newRepEntry];
-          await updateDoc(advisorDoc.ref, { advisedReps: updatedReps });
-          console.log('[CRDashboard] Registered self in Advisor list');
+      if (advisorDoc && advisorData) {
+        let adName = advisorData.advisorName || advisorData.facultyName || advisorData.name;
+        const advisorUid = advisorData.advisorId || advisorDoc.id;
+
+        // 1. If name is missing or a generic placeholder, try to fetch the real name from users/faculty
+        if (!adName || adName === 'Staff Advisor') {
+          try {
+            const advisorUserSnap = await getDoc(doc(db, 'users', advisorUid));
+            if (advisorUserSnap.exists()) {
+              adName = advisorUserSnap.data().name;
+            } else {
+              const advisorFacultySnap = await getDoc(doc(db, 'faculty', advisorUid));
+              if (advisorFacultySnap.exists()) {
+                adName = advisorFacultySnap.data().name;
+              }
+            }
+          } catch (e) {
+            console.warn('[CRDashboard] Could not fetch real advisor name:', e.message);
+          }
+        }
+
+        // Final fallback if name is still missing
+        if (!adName || adName === 'Staff Advisor') {
+          adName = advisorData.advisorName || advisorData.name || 'Staff Advisor';
+        }
+
+        console.log('[CRDashboard] Resolved Staff Advisor:', adName);
+
+        // Update local state and cache
+        setCRData(prev => ({ ...prev, advisorName: adName }));
+        const currentStored = await AsyncStorage.getItem('crData');
+        if (currentStored) {
+          const parsed = JSON.parse(currentStored);
+          await AsyncStorage.setItem('crData', JSON.stringify({ ...parsed, advisorName: adName }));
+        }
+
+        // 4. Register self in Advisor's advisedReps if not already there
+        if (advisorDoc.ref.path.includes('staffAdvisors')) {
+          const currentReps = advisorData.advisedReps || [];
+          const isAlreadyListed = currentReps.some(r => r.repId === myId || (r.email && r.email.toLowerCase().trim() === myEmail));
+
+          if (!isAlreadyListed) {
+            const newRepEntry = {
+              repId: myId,
+              repName: name,
+              email: myEmail,
+              joiningYear: targetYearInt,
+              departmentId: resolvedCode,
+              role: 'CR'
+            };
+            await updateDoc(advisorDoc.ref, {
+              advisedReps: [...currentReps, newRepEntry],
+              updatedAt: serverTimestamp()
+            });
+            console.log('[CRDashboard] Success: Established and saved connection to advisor');
+          }
         }
       } else {
-        console.log('[CRDashboard] No Staff Advisor found for', { targetYear, departmentId });
+        console.log(`[CRDashboard] Result: No Staff Advisor found for this Rep.`);
         setCRData(prev => ({ ...prev, advisorName: null }));
+        // Clean cache too
+        const currentStored = await AsyncStorage.getItem('crData');
+        if (currentStored) {
+          const parsed = JSON.parse(currentStored);
+          delete parsed.advisorName;
+          await AsyncStorage.setItem('crData', JSON.stringify(parsed));
+        }
       }
 
     } catch (e) {

@@ -3,8 +3,8 @@
  * Handles loading, updating, and promoting academic years with batch-based student data
  */
 
-import { collection, deleteField, doc, getDoc, getDocs, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
-import { getCurrentAcademicYear, getYearDisplayLabel, setCurrentAcademicYear } from '../constants/academicYear';
+import { collection, deleteField, doc, getDocs, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
+import { getCurrentAcademicYear, getYearDisplayLabel } from '../constants/academicYear';
 import { db } from '../firebase/firebaseConfig';
 
 const SETTINGS_DOC_PATH = 'settings/academicYear';
@@ -15,98 +15,48 @@ const GRADUATED_ARCHIVE_PATH = 'graduatedStudents';
  * Falls back to hardcoded value if not found
  */
 export const loadAcademicYear = async () => {
+  // FIXED ACADEMIC YEAR: Always return 2025
+  // This ensures Year 1 = 2025, Year 2 = 2024, Year 3 = 2023, Year 4 = 2022
+  const fixedYear = 2025;
+  
   try {
+    // Update Firestore to match the fixed year if needed
     const settingsRef = doc(db, SETTINGS_DOC_PATH);
-    const snap = await getDoc(settingsRef);
-
-    if (snap.exists()) {
-      let year = snap.data().currentYear;
-      if (year && typeof year === 'number') {
-        // Reset logic for incorrect future years (Fix for mapping to 2025 base)
-        if (year > 2026) {
-          console.log('🔄 Detected incorrect future mapping in Firestore:', year, '- Resetting to 2025');
-          year = 2025;
-        }
-        setCurrentAcademicYear(year);
-        console.log('📅 Loaded academic year from Firestore mapping:', year);
-        return year;
-      }
-    }
-
-    // Initialize Firestore with current hardcoded value
-    const fallbackYear = getCurrentAcademicYear();
     await setDoc(settingsRef, {
-      currentYear: fallbackYear,
+      currentYear: fixedYear,
       lastUpdated: serverTimestamp(),
-      updatedBy: 'system'
-    });
+      updatedBy: 'system',
+      note: 'Fixed academic year - Year 1=2025, Year 2=2024, Year 3=2023, Year 4=2022'
+    }, { merge: true });
 
-    console.log('📅 Initialized academic year in Firestore:', fallbackYear);
-    return fallbackYear;
+    console.log('📅 Using FIXED academic year:', fixedYear);
+    return fixedYear;
   } catch (error) {
-    console.error('Error loading academic year:', error);
-    return getCurrentAcademicYear(); // fallback
+    console.error('Error setting fixed academic year:', error);
+    return fixedYear; // Always return fixed year even on error
   }
 };
 
 /**
- * Increment the academic year and physically migrate all student data
- * Year 3 → Year 4, Year 2 → Year 3, Year 1 → Year 2
- * Archives Year 4 students before promotion
- * Creates empty Year 1 for new batch
+ * DEPRECATED: Academic year promotion is disabled
+ * The academic year is FIXED at 2025 with the following mapping:
+ * - Year 1 = 2025
+ * - Year 2 = 2024
+ * - Year 3 = 2023
+ * - Year 4 = 2022
  * 
- * @param {string} facultyId - Faculty performing the promotion
- * @returns {Promise<{success: boolean, message: string, archivedCount: number, migratedCount: number}>}
+ * This function is disabled to prevent changing the fixed year structure.
  */
 export const promoteAcademicYear = async (facultyId) => {
-  try {
-    console.log('🎓 Starting academic year promotion...');
-
-    // 1. Load current academic year
-    const currentYear = await loadAcademicYear();
-    const newAcademicYear = currentYear + 1;
-
-    // 2. Archive Year 4 students first (they graduate)
-    const archivedCount = await archiveYear4Students(facultyId);
-
-    // 3. Migrate students: Year 3→4, Year 2→3, Year 1→2
-    const migratedCount = await migrateStudentsByYear(facultyId, newAcademicYear);
-
-    // 4. Update academic year in Firestore (Global Label Mapping)
-    const settingsRef = doc(db, SETTINGS_DOC_PATH);
-    await setDoc(settingsRef, {
-      currentYear: newAcademicYear,
-      lastUpdated: serverTimestamp(),
-      updatedBy: facultyId,
-      previousYear: currentYear,
-      promotionDate: serverTimestamp()
-    });
-
-    // 5. Update in-memory value
-    setCurrentAcademicYear(newAcademicYear);
-
-    console.log(`✅ Academic year promoted: ${currentYear} → ${newAcademicYear}`);
-    console.log(`📚 Archived ${archivedCount} Year 4 students`);
-    console.log(`🔄 Migrated ${migratedCount} students to next level`);
-
-    return {
-      success: true,
-      message: `Academic year promoted to ${newAcademicYear}. Labels shifted forward. ${migratedCount} students updated. ${archivedCount} students graduated.`,
-      archivedCount,
-      migratedCount,
-      previousYear: currentYear,
-      newYear: newAcademicYear
-    };
-
-  } catch (error) {
-    console.error('❌ Error promoting academic year:', error);
-    return {
-      success: false,
-      message: `Failed to promote academic year: ${error.message}`,
-      archivedCount: 0,
-      migratedCount: 0
-    };
-  }
+  console.warn('⚠️ promoteAcademicYear is DISABLED - Academic year is FIXED at 2025');
+  console.log('📌 Current mapping: Year 1=2025, Year 2=2024, Year 3=2023, Year 4=2022');
+  
+  return {
+    success: false,
+    message: 'Academic year promotion is disabled. The year structure is fixed: Year 1=2025, Year 2=2024, Year 3=2023, Year 4=2022.',
+    archivedCount: 0,
+    migratedCount: 0
+  };
 };
 
 /**

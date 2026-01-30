@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import {
   addDoc,
@@ -11,10 +12,11 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where
 } from 'firebase/firestore';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -42,6 +44,7 @@ const StaffAdvisorScreen = () => {
   const [facultyId, setFacultyId] = useState(null);
   const [isStaffAdvisor, setIsStaffAdvisor] = useState(false);
   const [advisorJoiningYear, setAdvisorJoiningYear] = useState(null);
+  const [advisorDept, setAdvisorDept] = useState(null);
   const [activeTab, setActiveTab] = useState('overview');
 
   // Enrollment State
@@ -68,6 +71,10 @@ const StaffAdvisorScreen = () => {
   const [editTaskTitle, setEditTaskTitle] = useState('');
   const [editTaskDescription, setEditTaskDescription] = useState('');
 
+  // Sub-tasks State
+  const [newSubTasks, setNewSubTasks] = useState([]);
+  const [subTaskInput, setSubTaskInput] = useState('');
+
   // Chat State
   const [messages, setMessages] = useState([]);
   const [inputMessage, setInputMessage] = useState('');
@@ -78,6 +85,19 @@ const StaffAdvisorScreen = () => {
   useEffect(() => {
     loadUserStatus();
   }, []);
+
+  // Refresh connected reps whenever the screen is focused
+  useFocusEffect(
+    useCallback(() => {
+      if (isStaffAdvisor && advisorJoiningYear) {
+        const deptCode = userData?.departmentId || userData?.department || userData?.departmentCode || userData?.dept;
+        if (deptCode) {
+          console.log('[StaffAdvisor] Screen focused - Refreshing connected reps');
+          autoConnectReps(advisorJoiningYear, deptCode);
+        }
+      }
+    }, [isStaffAdvisor, advisorJoiningYear, userData])
+  );
 
   const loadUserStatus = async () => {
     try {
@@ -106,12 +126,15 @@ const StaffAdvisorScreen = () => {
           console.log('[StaffAdvisor] Found Advisor Status in Faculty Doc:', data);
 
           setIsStaffAdvisor(true);
-          const joiningYear = data.advisorJoiningYear || data.joiningYear;
+          const rawYear = data.advisorJoiningYear || data.joiningYear || '';
+          const joiningYear = rawYear.toString().replace('year_', '');
           setAdvisorJoiningYear(joiningYear);
 
-          // Auto-connect logic
-          const deptCode = data.departmentId || data.department || data.departmentCode || data.dept;
+          // Auto-connect and Subscribe
+          const deptCode = resolveDeptCode(data.departmentId || data.department || data.departmentCode || data.dept || 'UNKNOWN');
+          setAdvisorDept(deptCode);
           autoConnectReps(joiningYear, deptCode);
+          setupRealtimeSubscriptions(user.uid, joiningYear, deptCode);
         } else {
           // If not marked in faculty doc, prompt to enroll
           console.log('[StaffAdvisor] Not marked as Staff Advisor.');
@@ -179,122 +202,169 @@ const StaffAdvisorScreen = () => {
     }
   };
 
+  const resolveDeptCode = (raw) => {
+    if (!raw) return 'UNKNOWN';
+    const s = raw.toString().toUpperCase().trim();
+    if (s.includes('INFORMATION TECHNOLOGY') || s === 'IT') return 'IT';
+    if (s.includes('COMPUTER SCIENCE') || s === 'CSE' || s === 'CS') return 'CSE';
+    if (s.includes('ELECTRONICS') || s === 'ECE') return 'ECE';
+    if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
+    if (s.includes('CIVIL')) return 'CIVIL';
+    if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
+    return s;
+  };
+
   const autoConnectReps = async (year, department) => {
-    if (!year || !department) return;
+    if (!year) {
+      console.warn('[StaffAdvisor] autoConnectReps: Missing year');
+      return;
+    }
 
     try {
       setConnectionStatus('connecting');
-      const targetYear = parseInt(year) || year;
-      const targetDept = department?.toString().toUpperCase();
-      console.log(`[StaffAdvisor] Auto-connecting reps for Year: ${targetYear}, Dept: ${targetDept}`);
+
+      // 1. Resolve Constants
+      const targetYearInt = parseInt(year) || parseInt(year.toString().replace('year_', ''));
+      const targetYearStr = targetYearInt?.toString() || year.toString();
+
+      // Get department identifiers from all possible sources
+      const rawDeptId = (department || userData?.departmentId || '').toString().toUpperCase().trim();
+      const rawDeptName = (userData?.departmentName || userData?.department || '').toString().toUpperCase().trim();
+
+      console.log(`[StaffAdvisor] Starting Auto-Connect: Year=${targetYearInt}, DeptID=${rawDeptId}, DeptName=${rawDeptName}`);
+
+      // 2. Resolve Department Short Code (The "Single Source of Truth" for paths)
+      const resolvedCode = resolveDeptCode(department || rawDeptId || rawDeptName);
+      setAdvisorDept(resolvedCode);
+
+      // If still a long ID/Name, try to fallback to a mapping or use as is
+      console.log(`[StaffAdvisor] Resolved Short Code: ${resolvedCode}`);
+
+      // 3. Build Search Variations
+      const deptVariations = [...new Set([resolvedCode, rawDeptId, rawDeptName])].filter(v => v);
+      const collectionVariations = [...new Set([`department_${resolvedCode}`, `department_${rawDeptId}`, `department_${rawDeptName}`])].filter(v => v);
 
       let foundRepsList = [];
-      const usersRef = collection(db, 'users');
-      // "classrepresentative" collection logic (Legacy but kept for robustness)
+
+      // 4. Search "classrepresentative" collection (Deep Scan)
       const years = ['year_1', 'year_2', 'year_3', 'year_4'];
-      const deptId = targetDept === 'INFORMATION TECHNOLOGY' ? 'IT' : targetDept;
-
-      // 1. Check "classrepresentative" collection
       for (const y of years) {
-        try {
-          const crRef = collection(db, 'classrepresentative', y, `department_${deptId}`);
-          const crSnap = await getDocs(crRef);
+        for (const collName of collectionVariations) {
+          try {
+            const crRef = collection(db, 'classrepresentative', y, collName);
+            const crSnap = await getDocs(crRef);
 
-          for (const doc of crSnap.docs) {
-            const crData = doc.data();
-            if (crData.active === false) continue;
+            if (!crSnap.empty) {
+              console.log(`[StaffAdvisor] Found entries in ${y}/${collName}`);
+              crSnap.docs.forEach(doc => {
+                const crData = doc.data();
+                if (crData.active === false) return;
 
-            const repYear = parseInt(crData.joiningYear) || targetYear; // Fallback if missing
-            if (repYear == targetYear) {
-              foundRepsList.push({
-                id: doc.id,
-                repId: crData.studentId || doc.id, // Ensure repId is present
-                repName: crData.name,
-                departmentId: deptId,
-                departmentName: targetDept,
-                joiningYear: targetYear,
-                ...crData
+                const repYear = crData.joiningYear;
+                const yearMatches = (repYear == targetYearInt || repYear?.toString() == targetYearStr);
+
+                if (yearMatches) {
+                  const rId = crData.studentId || crData.id || doc.id;
+                  if (!foundRepsList.some(r => r.repId === rId)) {
+                    foundRepsList.push({
+                      id: doc.id,
+                      repId: rId,
+                      repName: crData.name || crData.repName || 'Unknown Rep',
+                      departmentId: resolvedCode,
+                      departmentName: rawDeptName,
+                      joiningYear: targetYearInt,
+                      ...crData
+                    });
+                  }
+                }
               });
             }
+          } catch (e) {
+            // Silently skip non-existent paths
           }
-        } catch (e) {
-          // Ignore missing collections
         }
       }
 
-      // 2. Check "users" collection for role="CR"
-      const crUserQuery = query(usersRef, where('role', '==', 'CR'), where('departmentId', '==', deptId)); // departmentId match
-      const crUserSnap = await getDocs(crUserQuery);
+      // 5. Search "users" collection (Broad Query)
+      try {
+        const usersRef = collection(db, 'users');
+        // We query for any active rep markers
+        const q1 = query(usersRef, where('role', 'in', ['CR', 'cr', 'representative']));
+        const q2 = query(usersRef, where('isRepresentative', '==', true));
 
-      crUserSnap.forEach(doc => {
-        const data = doc.data();
-        // Check joiningYear
-        const uYear = parseInt(data.joiningYear);
-        if (uYear == targetYear) {
-          // Avoid duplicates
-          if (!foundRepsList.some(r => r.repId === doc.id)) {
-            foundRepsList.push({
-              id: doc.id,
-              repId: doc.id,
-              repName: data.name,
-              departmentId: deptId,
-              departmentName: targetDept,
-              joiningYear: targetYear,
-              ...data
-            });
+        const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
+        const combinedDocs = [...snap1.docs, ...snap2.docs];
+        const uniqueDocs = new Map();
+        combinedDocs.forEach(d => uniqueDocs.set(d.id, d));
+
+        console.log(`[StaffAdvisor] Scanning ${uniqueDocs.size} users with CR roles.`);
+
+        uniqueDocs.forEach(doc => {
+          const data = doc.data();
+          const userDeptId = (data.departmentId || '').toString().toUpperCase().trim();
+          const userDeptCode = (data.departmentCode || '').toString().toUpperCase().trim();
+          const userDeptName = (data.department || data.departmentName || '').toString().toUpperCase().trim();
+          const userYear = data.joiningYear;
+
+          const yearMatches = (userYear == targetYearInt || userYear?.toString() == targetYearStr);
+          const deptMatches = deptVariations.some(v =>
+            userDeptId === v || userDeptCode === v || userDeptName === v
+          );
+
+          if (yearMatches && deptMatches) {
+            if (!foundRepsList.some(r => r.repId === doc.id)) {
+              console.log(`[StaffAdvisor] User Match Found: ${data.name}`);
+              foundRepsList.push({
+                id: doc.id,
+                repId: doc.id,
+                repName: data.name,
+                departmentId: resolvedCode,
+                departmentName: rawDeptName,
+                joiningYear: targetYearInt,
+                ...data
+              });
+            }
           }
-        }
-      });
+        });
+      } catch (e) {
+        console.warn('[StaffAdvisor] Error scanning users:', e.message);
+      }
 
-      console.log(`[StaffAdvisor] Found ${foundRepsList.length} Reps.`);
+      // 6. Update State and Firestore
+      console.log(`[StaffAdvisor] Auto-Connect complete. Found ${foundRepsList.length} Reps.`);
       setConnectedReps(foundRepsList);
 
-      // 3. UPDATE Staff Advisor Doc with `advisedReps`
       const currentUser = auth.currentUser;
       if (currentUser && foundRepsList.length > 0) {
-        // We use 'staffAdvisors' collection as per requirement, or fallback to faculty if that's the primary
-        // Per prompt: "Staff Advisors Collection (staffAdvisors)"
+        setConnectionStatus('connected');
         const staffAdvisorRef = doc(db, 'staffAdvisors', currentUser.uid);
-        // Check if doc exists, if so update/merge
-        const saSnap = await getDoc(staffAdvisorRef);
-
         const advisedRepsData = foundRepsList.map(r => ({
           repId: r.repId || r.id,
           repName: r.repName || r.name,
           joiningYear: r.joiningYear,
-          departmentId: r.departmentId
+          departmentId: r.departmentId || resolvedCode
         }));
 
         const saData = {
           advisorId: currentUser.uid,
-          advisorName: userData?.name || 'Staff Advisor',
-          facultyName: userData?.name || 'Staff Advisor',
-          departmentId: deptId,
-          departmentName: targetDept,
-          joiningYear: targetYear.toString(),
+          advisorName: userData?.name || userData?.facultyName || 'Staff Advisor',
+          departmentId: resolvedCode,
+          departmentName: rawDeptName,
+          joiningYear: targetYearStr,
           isStaffAdvisor: true,
           advisedReps: advisedRepsData,
           updatedAt: serverTimestamp()
         };
 
-        if (saSnap.exists()) {
-          await updateDoc(staffAdvisorRef, { advisedReps: advisedRepsData, updatedAt: serverTimestamp() });
-        } else {
-          await setDoc(staffAdvisorRef, saData);
-        }
-        console.log('[StaffAdvisor] Updated advisedReps in Firestore.');
-      }
+        await setDoc(staffAdvisorRef, saData, { merge: true });
 
-      if (foundRepsList.length > 0) {
-        setConnectionStatus('connected');
-        const user = auth.currentUser;
-        setupRealtimeSubscriptions(user.uid, targetYear, targetDept);
+        setupRealtimeSubscriptions(currentUser.uid, targetYearStr, resolvedCode);
       } else {
         setConnectionStatus('awaiting');
       }
 
     } catch (error) {
-      console.error('[StaffAdvisor] Error in auto-connection:', error);
+      console.error('[StaffAdvisor] Critical error in auto-connection:', error);
       setConnectionStatus('awaiting');
     }
   };
@@ -309,7 +379,7 @@ const StaffAdvisorScreen = () => {
     const targetYear = year.toString();
 
     // Use passed department or fallback to userData - prioritize departmentId
-    const deptCode = deptParam || userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+    const deptCode = deptParam || advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
     const deptDoc = `department_${deptCode}`;
     const yearSubcol = `year_${targetYear}`;
 
@@ -409,14 +479,15 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const deptCode = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
       const deptDoc = `department_${deptCode}`;
       const yearSubcol = `year_${advisorJoiningYear}`;
 
       await addDoc(collection(db, 'todos', deptDoc, yearSubcol), {
         title: newTaskTitle.trim(),
-        // Description field removed per request
+        subTasks: newSubTasks,
         status: 'pending',
+        lockedByAdvisor: false,
         createdBy: auth.currentUser?.uid,
         completedBy: null,
         createdAt: serverTimestamp(),
@@ -424,7 +495,8 @@ const StaffAdvisorScreen = () => {
       });
 
       setNewTaskTitle('');
-      setNewTaskDescription('');
+      setNewSubTasks([]);
+      setSubTaskInput('');
       setShowAddTaskModal(false);
     } catch (error) {
       console.error('Error adding task:', error);
@@ -432,9 +504,23 @@ const StaffAdvisorScreen = () => {
     }
   };
 
+  const addSubTask = () => {
+    if (!subTaskInput.trim()) return;
+    setNewSubTasks([...newSubTasks, { title: subTaskInput.trim(), completed: false }]);
+    setSubTaskInput('');
+  };
+
+  const removeSubTask = (index) => {
+    const updated = [...newSubTasks];
+    updated.splice(index, 1);
+    setNewSubTasks(updated);
+  };
+
   const handleEditTask = (task) => {
     setEditingTask(task);
     setEditTaskTitle(task.title);
+    setNewSubTasks(task.subTasks || []);
+    setSubTaskInput('');
     setShowEditTaskModal(true);
   };
 
@@ -445,19 +531,21 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const deptCode = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
       const deptDoc = `department_${deptCode}`;
       const yearSubcol = `year_${advisorJoiningYear}`;
 
       const taskRef = doc(db, 'todos', deptDoc, yearSubcol, editingTask.id);
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
-        // Description field removed
+        subTasks: newSubTasks,
         updatedAt: serverTimestamp()
       });
 
       setShowEditTaskModal(false);
       setEditingTask(null);
+      setNewSubTasks([]);
+      setSubTaskInput('');
       Alert.alert('Success', 'Task updated successfully');
     } catch (error) {
       console.error('Error updating task:', error);
@@ -479,7 +567,7 @@ const StaffAdvisorScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              const deptCode = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+              const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
               const deptDoc = `department_${deptCode}`;
               const yearSubcol = `year_${advisorJoiningYear}`;
 
@@ -497,20 +585,60 @@ const StaffAdvisorScreen = () => {
 
   const handleToggleTaskStatus = async (task) => {
     try {
-      const deptCode = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
+      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
       const deptDoc = task.deptDoc || `department_${deptCode}`;
       const yearSubcol = task.yearSubcol || `year_${advisorJoiningYear}`;
 
       const taskRef = doc(db, 'todos', deptDoc, yearSubcol, task.id);
       const newStatus = task.status === 'completed' ? 'pending' : 'completed';
+
+      // If marking as completed, also mark all subtasks as completed (optional but helpful)
+      const updatedSubTasks = task.subTasks ? task.subTasks.map(st => ({
+        ...st,
+        completed: newStatus === 'completed' ? true : st.completed
+      })) : [];
+
       await updateDoc(taskRef, {
         status: newStatus,
+        subTasks: updatedSubTasks,
+        lockedByAdvisor: newStatus === 'completed',
         completedBy: newStatus === 'completed' ? 'faculty' : null,
         completedAt: newStatus === 'completed' ? serverTimestamp() : null,
         updatedAt: serverTimestamp()
       });
     } catch (error) {
       console.error('Error updating task status:', error);
+    }
+  };
+
+  const handleToggleSubTask = async (task, subTaskIndex) => {
+    try {
+      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
+      const deptDoc = task.deptDoc || `department_${deptCode}`;
+      const yearSubcol = task.yearSubcol || `year_${advisorJoiningYear}`;
+
+      const taskRef = doc(db, 'todos', deptDoc, yearSubcol, task.id);
+      const updatedSubTasks = [...(task.subTasks || [])];
+      updatedSubTasks[subTaskIndex] = {
+        ...updatedSubTasks[subTaskIndex],
+        completed: !updatedSubTasks[subTaskIndex].completed
+      };
+
+      // Check if all subtasks are now completed
+      const allCompleted = updatedSubTasks.every(st => st.completed);
+      const anyCompleted = updatedSubTasks.some(st => st.completed);
+
+      const updateData = {
+        subTasks: updatedSubTasks,
+        updatedAt: serverTimestamp()
+      };
+
+      // If all subtasks completed, maybe auto-complete the main task?
+      // For now, let's keep it manual but show progress.
+
+      await updateDoc(taskRef, updateData);
+    } catch (error) {
+      console.error('Error toggling subtask:', error);
     }
   };
 
@@ -550,17 +678,24 @@ const StaffAdvisorScreen = () => {
             {userRole === 'faculty' ? (
               connectedReps.length > 0 ? (
                 <View>
-                  {connectedReps.map((rep, idx) => (
-                    <View key={idx} style={{ alignItems: 'flex-end', marginTop: idx > 0 ? 8 : 0, paddingBottom: 4, borderBottomWidth: idx < connectedReps.length - 1 ? 1 : 0, borderBottomColor: '#eee' }}>
-                      <Text style={styles.value}>{rep.repName || rep.name}</Text>
-                      <Text style={[styles.label, { fontSize: 11 }]}>ID: {rep.repId || rep.id}</Text>
-                      <Text style={[styles.label, { fontSize: 11 }]}>{rep.joiningYear} Batch • {rep.departmentName || rep.departmentId}</Text>
+                  {/* Use a combination of normalized name and email for foolproof deduplication */}
+                  {Array.from(new Map(connectedReps.map(item => {
+                    const name = (item.repName || item.name || '').toLowerCase().trim();
+                    const email = (item.email || '').toLowerCase().trim();
+                    const key = email ? `${name}_${email}` : name;
+                    return [key, item];
+                  })).values()).map((rep, idx) => (
+                    <View key={idx} style={{ alignItems: 'flex-end', marginTop: idx > 0 ? 12 : 0, paddingBottom: 8, borderBottomWidth: idx < connectedReps.length - 1 ? 0.5 : 0, borderBottomColor: '#eee' }}>
+                      <Text style={[styles.value, { fontWeight: '700', fontSize: 15 }]}>{rep.repName || rep.name}</Text>
+                      <Text style={[styles.label, { fontSize: 13, marginTop: 4, color: '#555' }]}>
+                        {rep.joiningYear} Batch • {(rep.departmentName || rep.departmentId || '').toUpperCase()}
+                      </Text>
                     </View>
                   ))}
                 </View>
               ) : (
                 <Text style={[styles.value, { color: connectionStatus === 'connecting' ? '#f39c12' : '#e74c3c' }]}>
-                  {connectionStatus === 'connecting' ? 'Searching...' : 'No Reps Linked'}
+                  {connectionStatus === 'connecting' ? 'Searching...' : 'No reps linked'}
                 </Text>
               )
             ) : (
@@ -642,6 +777,27 @@ const StaffAdvisorScreen = () => {
                   <Text style={[styles.taskTitle, item.status === 'completed' && styles.taskTitleCompleted]}>
                     {item.title}
                   </Text>
+                  {/* Sub-tasks Section */}
+                  {item.subTasks && item.subTasks.length > 0 && (
+                    <View style={styles.subTasksList}>
+                      {item.subTasks.map((st, idx) => (
+                        <TouchableOpacity
+                          key={idx}
+                          style={styles.subTaskItem}
+                          onPress={() => handleToggleSubTask(item, idx)}
+                        >
+                          <Ionicons
+                            name={st.completed ? 'checkmark-circle' : 'ellipse-outline'}
+                            size={18}
+                            color={st.completed ? '#2ecc71' : '#bdc3c7'}
+                          />
+                          <Text style={[styles.subTaskText, st.completed && styles.taskTitleCompleted]}>
+                            {st.title}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  )}
                 </View>
               </TouchableOpacity>
               {userRole === 'faculty' && (
@@ -734,7 +890,7 @@ const StaffAdvisorScreen = () => {
               {[
                 { id: 'overview', label: 'Overview', icon: 'home', enabled: true },
                 { id: 'tasks', label: 'To-Do Management', icon: 'list', enabled: true },
-                { id: 'chat', label: 'Communication', icon: 'chatbubbles', enabled: true }
+                { id: 'dueList', label: 'Due List', icon: 'card-outline', enabled: true }
               ].map(tab => (
                 <TouchableOpacity
                   key={tab.id}
@@ -745,9 +901,13 @@ const StaffAdvisorScreen = () => {
                   ]}
                   onPress={() => {
                     if (tab.enabled) {
-                      setActiveTab(tab.id);
+                      if (tab.id === 'dueList') {
+                        router.push('/due-list');
+                      } else {
+                        setActiveTab(tab.id);
+                      }
                     } else {
-                      Alert.alert('Not Connected', 'Please connect with the Class Representative to enable this feature.');
+                      Alert.alert('Not Connected', 'Connect with the Class Representative to enable features.');
                     }
                   }}
                 >
@@ -767,7 +927,6 @@ const StaffAdvisorScreen = () => {
           <ScrollView contentContainerStyle={styles.scrollContent}>
             {activeTab === 'overview' && renderOverviewTab()}
             {activeTab === 'tasks' && renderTasksTab()}
-            {activeTab === 'chat' && renderCommunicationTab()}
           </ScrollView>
         </>
       )}
@@ -880,6 +1039,31 @@ const StaffAdvisorScreen = () => {
               onChangeText={setNewTaskTitle}
             />
 
+            <Text style={styles.inputLabel}>Checklist Items</Text>
+            <View style={styles.subTaskInputRow}>
+              <TextInput
+                style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                placeholder="Add sub-task..."
+                value={subTaskInput}
+                onChangeText={setSubTaskInput}
+              />
+              <TouchableOpacity style={styles.addSubBtn} onPress={addSubTask}>
+                <Ionicons name="add" size={24} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={styles.subTaskListDraft} nestedScrollEnabled={true}>
+              {newSubTasks.map((st, idx) => (
+                <View key={idx} style={styles.subTaskItemDraft}>
+                  <Ionicons name="radio-button-on" size={14} color="#9b59b6" />
+                  <Text style={styles.subTaskTextDraft}>{st.title}</Text>
+                  <TouchableOpacity onPress={() => removeSubTask(idx)}>
+                    <Ionicons name="close-circle" size={20} color="#e74c3c" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+
 
 
             <TouchableOpacity style={styles.submitBtn} onPress={handleAddTask}>
@@ -906,6 +1090,31 @@ const StaffAdvisorScreen = () => {
               value={editTaskTitle}
               onChangeText={setEditTaskTitle}
             />
+
+            <Text style={styles.inputLabel}>Checklist Items</Text>
+            <View style={styles.subTaskInputRow}>
+              <TextInput
+                style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                placeholder="Add sub-task..."
+                value={subTaskInput}
+                onChangeText={setSubTaskInput}
+              />
+              <TouchableOpacity style={styles.addSubBtn} onPress={addSubTask}>
+                <Ionicons name="add" size={24} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={styles.subTaskListDraft} nestedScrollEnabled={true}>
+              {newSubTasks.map((st, idx) => (
+                <View key={idx} style={styles.subTaskItemDraft}>
+                  <Ionicons name="radio-button-on" size={14} color="#9b59b6" />
+                  <Text style={styles.subTaskTextDraft}>{st.title}</Text>
+                  <TouchableOpacity onPress={() => removeSubTask(idx)}>
+                    <Ionicons name="close-circle" size={20} color="#e74c3c" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
 
 
 
@@ -1263,6 +1472,61 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontWeight: 'bold',
     fontSize: 16,
+  },
+  subTaskInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 10,
+  },
+  addSubBtn: {
+    backgroundColor: '#9b59b6',
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  subTaskListDraft: {
+    maxHeight: 150,
+    marginBottom: 15,
+  },
+  subTaskItemDraft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#f8f9fa',
+    padding: 10,
+    borderRadius: 8,
+    marginBottom: 5,
+    borderWidth: 1,
+    borderColor: '#eee',
+  },
+  subTaskTextDraft: {
+    flex: 1,
+    marginLeft: 10,
+    fontSize: 14,
+    color: '#2c3e50',
+  },
+  inputLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#7f8c8d',
+    marginBottom: 8,
+    marginTop: 10,
+  },
+  subTasksList: {
+    marginTop: 8,
+    paddingLeft: 4,
+  },
+  subTaskItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 4,
+  },
+  subTaskText: {
+    fontSize: 14,
+    color: '#444',
+    marginLeft: 8,
   },
 });
 
