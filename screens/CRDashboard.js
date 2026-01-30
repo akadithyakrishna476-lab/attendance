@@ -2,24 +2,45 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { signOut } from 'firebase/auth';
-import { collection, collectionGroup, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { collection, collectionGroup, doc, getDoc, getDocs, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View
+    ActivityIndicator,
+    Alert,
+    FlatList,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TouchableOpacity,
+    View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { getYearDisplayLabel, loadAcademicYear } from '../utils/academicYearManager';
 
+const resolveDeptCode = (raw) => {
+  if (!raw) return 'UNKNOWN';
+  const s = raw.toString().toUpperCase().trim();
+  if (s.includes('INFORMATION TECHNOLOGY') || s === 'IT') return 'IT';
+  if (s.includes('COMPUTER SCIENCE') || s === 'CSE' || s === 'CS') return 'CSE';
+  if (s.includes('ELECTRONICS') || s === 'ECE') return 'ECE';
+  if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
+  if (s.includes('CIVIL')) return 'CIVIL';
+  if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
+  return s;
+};
+
 const CRDashboard = () => {
   const router = useRouter();
   const [crData, setCRData] = useState(null);
   const [userName, setUserName] = useState('Class Representative');
+  
+  // Tab state
+  const [activeTab, setActiveTab] = useState('overview');
+  
+  // Tasks State
+  const [tasks, setTasks] = useState([]);
+  const [loadingTasks, setLoadingTasks] = useState(false);
 
   useEffect(() => {
     const init = async () => {
@@ -40,6 +61,11 @@ const CRDashboard = () => {
 
           // 2. Fetch/Refresh Advisor Details from Firestore (Fix for disappearing name)
           await fetchAdvisorDetails(authUid, updatedProfile);
+          
+          // 3. Setup tasks subscription
+          if (updatedProfile) {
+            setupTasksSubscription(updatedProfile);
+          }
         }
       };
       refreshAll();
@@ -441,7 +467,85 @@ const CRDashboard = () => {
     );
   };
 
-  const menuItems = [
+  // Setup real-time tasks subscription
+  const setupTasksSubscription = (profile) => {
+    if (!profile) return;
+
+    const joiningYear = profile.joiningYear;
+    const deptId = profile.departmentId || profile.department;
+    
+    if (!joiningYear || !deptId) {
+      console.warn('[CRDashboard] Missing joiningYear or departmentId for tasks subscription');
+      return;
+    }
+
+    setLoadingTasks(true);
+    const resolvedDept = resolveDeptCode(deptId);
+    const yearId = `year_${joiningYear}`;
+    
+    console.log('[CRDashboard] Setting up tasks subscription:', { yearId, resolvedDept });
+
+    try {
+      const todosRef = collection(db, 'todos', resolvedDept, yearId);
+      const unsubscribe = onSnapshot(todosRef, (snapshot) => {
+        const tasksList = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          deptDoc: resolvedDept,
+          yearSubcol: yearId
+        }));
+        
+        console.log('[CRDashboard] Received tasks:', tasksList.length);
+        setTasks(tasksList);
+        setLoadingTasks(false);
+      }, (error) => {
+        console.error('[CRDashboard] Tasks subscription error:', error);
+        setLoadingTasks(false);
+      });
+
+      return unsubscribe;
+    } catch (error) {
+      console.error('[CRDashboard] Error setting up tasks subscription:', error);
+      setLoadingTasks(false);
+    }
+  };
+
+  // Handle task status toggle
+  const handleToggleTaskStatus = async (task) => {
+    try {
+      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const newStatus = task.status === 'completed' ? 'pending' : 'completed';
+      
+      await updateDoc(taskRef, {
+        status: newStatus,
+        completedAt: newStatus === 'completed' ? serverTimestamp() : null,
+        updatedAt: serverTimestamp()
+      });
+    } catch (error) {
+      console.error('Error updating task status:', error);
+    }
+  };
+
+  // Handle subtask toggle
+  const handleToggleSubTask = async (task, subTaskIndex) => {
+    try {
+      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const updatedSubTasks = [...(task.subTasks || [])];
+      updatedSubTasks[subTaskIndex] = {
+        ...updatedSubTasks[subTaskIndex],
+        completed: !updatedSubTasks[subTaskIndex].completed
+      };
+
+      await updateDoc(taskRef, {
+        subTasks: updatedSubTasks,
+        updatedAt: serverTimestamp()
+      });
+    } catch (error) {
+      console.error('Error toggling subtask:', error);
+    }
+  };
+
+  const allMenuItems = [
     {
       id: '1',
       title: 'Student Management',
@@ -506,7 +610,200 @@ const CRDashboard = () => {
       description: 'View assigned tasks',
       screen: '/cr-task-assignment',
     },
+    {
+      id: '9',
+      title: 'Due List',
+      icon: 'receipt',
+      color: '#2c7fb8',
+      description: 'View dues status',
+      screen: '/cr-due-list',
+    },
   ];
+
+  // Filter out Student Management and Staff Advisor Portal
+  const menuItems = allMenuItems.filter(item => item.id !== '1' && item.id !== '6');
+
+  // Render functions for tabs
+  const renderOverviewTab = () => (
+    <ScrollView contentContainerStyle={styles.scrollContent}>
+      {/* Profile Card */}
+      {crData && (
+        <View style={styles.profileCard}>
+          <View style={styles.profileHeader}>
+            <View style={styles.profileAvatar}>
+              <Text style={styles.profileAvatarText}>
+                {crData.name?.charAt(0) || 'C'}
+              </Text>
+            </View>
+            <View style={styles.profileInfo}>
+              <Text style={styles.profileName}>{crData.name}</Text>
+              <Text style={styles.profileEmail}>{crData.email}</Text>
+            </View>
+          </View>
+          <View style={styles.profileDetails}>
+            <View style={styles.profileDetailRow}>
+              <Ionicons name="school-outline" size={16} color="#7f8c8d" />
+              <Text style={styles.profileDetailText}>
+                Year: {crData.joiningYear ? `${crData.joiningYear} Batch` : (crData.currentYear ? getYearDisplayLabel(crData.currentYear) : 'N/A')}
+              </Text>
+            </View>
+            <View style={styles.profileDetailRow}>
+              <Ionicons name="business-outline" size={16} color="#7f8c8d" />
+              <Text style={styles.profileDetailText}>
+                Department: {crData.departmentName || crData.departmentId}
+              </Text>
+            </View>
+            <View style={styles.profileDetailRow}>
+              <Ionicons name="person-outline" size={16} color="#7f8c8d" />
+              <Text style={[styles.profileDetailText, { color: crData.advisorName ? '#2c3e50' : '#e74c3c' }]}>
+                Staff Advisor: {crData.advisorName || 'Not assigned yet'}
+              </Text>
+            </View>
+          </View>
+        </View>
+      )}
+
+      {/* Quick Stats */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>Quick Stats</Text>
+        <View style={styles.statGrid}>
+          <View style={styles.statItem}>
+            <Text style={styles.statNumber}>{tasks.length}</Text>
+            <Text style={styles.statLabel}>Total Tasks</Text>
+          </View>
+          <View style={styles.statItem}>
+            <Text style={[styles.statNumber, styles.statGood]}>
+              {tasks.filter(t => t.status === 'completed').length}
+            </Text>
+            <Text style={styles.statLabel}>Completed</Text>
+          </View>
+          <View style={styles.statItem}>
+            <Text style={[styles.statNumber, styles.statWarning]}>
+              {tasks.filter(t => t.status === 'pending').length}
+            </Text>
+            <Text style={styles.statLabel}>Pending</Text>
+          </View>
+        </View>
+      </View>
+
+      {/* Menu Grid */}
+      <Text style={styles.sectionTitle}>Quick Access</Text>
+      <View style={styles.menuGrid}>
+        {menuItems.map(item => (
+          <TouchableOpacity
+            key={item.id}
+            style={[styles.menuCard, { borderColor: item.color + '22' }]}
+            activeOpacity={0.9}
+            onPress={() => router.push(item.screen)}
+          >
+            <View style={[styles.iconContainer, { backgroundColor: item.color + '15' }]}>
+              <Ionicons name={item.icon} size={32} color={item.color} />
+            </View>
+            <Text style={styles.cardTitleSmall}>{item.title}</Text>
+            <Text style={styles.cardDescription}>{item.description}</Text>
+            <View style={styles.arrowContainer}>
+              <Ionicons name="chevron-forward" size={16} color={item.color} />
+            </View>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      {/* Info Section */}
+      <View style={styles.infoSection}>
+        <View style={styles.infoCard}>
+          <Ionicons name="information-circle" size={24} color="#3498db" />
+          <View style={styles.infoTextContainer}>
+            <Text style={styles.infoTitle}>Your Responsibilities</Text>
+            <Text style={styles.infoText}>
+              As a Class Representative, you help coordinate between students and faculty.
+            </Text>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  );
+
+  const renderTasksTab = () => (
+    <View style={{ flex: 1 }}>
+      <View style={styles.todoHeader}>
+        <View style={styles.todoHeaderTop}>
+          <TouchableOpacity onPress={() => setActiveTab('overview')} style={styles.backButton}>
+            <Ionicons name="chevron-back" size={24} color="#fff" />
+            <Text style={styles.backText}>Back</Text>
+          </TouchableOpacity>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <View style={styles.todoHeaderIcons}>
+              <Ionicons name="people" size={20} color="#fff" />
+              <Text style={styles.todoCountText}>{tasks.length}</Text>
+            </View>
+          </View>
+        </View>
+        <Text style={styles.todoHeaderText}>To-Do Tasks</Text>
+      </View>
+
+      <View style={styles.todoListContainer}>
+        {loadingTasks ? (
+          <View style={styles.centerContainer}>
+            <ActivityIndicator size="large" color="#0f5f73" />
+          </View>
+        ) : (
+          <FlatList
+            data={tasks}
+            keyExtractor={item => item.id}
+            scrollEnabled={true}
+            renderItem={({ item }) => (
+              <View style={[styles.taskItemContainer, item.status === 'completed' && styles.taskItemCompleted]}>
+                <TouchableOpacity
+                  style={styles.taskItem}
+                  onPress={() => handleToggleTaskStatus(item)}
+                >
+                  <View style={styles.taskCheckmark}>
+                    <Ionicons
+                      name={item.status === 'completed' ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={26}
+                      color={item.status === 'completed' ? '#2ecc71' : '#bdc3c7'}
+                    />
+                  </View>
+                  <View style={styles.taskInfo}>
+                    <Text style={[styles.taskTitle, item.status === 'completed' && styles.taskTitleCompleted]}>
+                      {item.title}
+                    </Text>
+                    {/* Sub-tasks Section */}
+                    {item.subTasks && item.subTasks.length > 0 && (
+                      <View style={styles.subTasksList}>
+                        {item.subTasks.map((st, idx) => (
+                          <TouchableOpacity
+                            key={idx}
+                            style={styles.subTaskItem}
+                            onPress={() => handleToggleSubTask(item, idx)}
+                          >
+                            <Ionicons
+                              name={st.completed ? 'checkmark-circle' : 'ellipse-outline'}
+                              size={18}
+                              color={st.completed ? '#2ecc71' : '#bdc3c7'}
+                            />
+                            <Text style={[styles.subTaskText, st.completed && styles.taskTitleCompleted]}>
+                              {st.title}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+                </TouchableOpacity>
+              </View>
+            )}
+            ListEmptyComponent={() => (
+              <View style={styles.emptyState}>
+                <Ionicons name="checkmark-done-circle" size={48} color="#bdc3c7" />
+                <Text style={styles.emptyStateText}>No tasks yet</Text>
+              </View>
+            )}
+          />
+        )}
+      </View>
+    </View>
+  );
 
   return (
     <SafeAreaView style={styles.container}>
@@ -537,80 +834,38 @@ const CRDashboard = () => {
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Profile Card */}
-        {crData && (
-          <View style={styles.profileCard}>
-            <View style={styles.profileHeader}>
-              <View style={styles.profileAvatar}>
-                <Text style={styles.profileAvatarText}>
-                  {crData.name?.charAt(0) || 'C'}
-                </Text>
-              </View>
-              <View style={styles.profileInfo}>
-                <Text style={styles.profileName}>{crData.name}</Text>
-                <Text style={styles.profileEmail}>{crData.email}</Text>
-              </View>
-            </View>
-            <View style={styles.profileDetails}>
-              <View style={styles.profileDetailRow}>
-                <Ionicons name="school-outline" size={16} color="#7f8c8d" />
-                <Text style={styles.profileDetailText}>
-                  Year: {crData.joiningYear ? `${crData.joiningYear} Batch` : (crData.currentYear ? getYearDisplayLabel(crData.currentYear) : 'N/A')}
-                </Text>
-              </View>
-              <View style={styles.profileDetailRow}>
-                <Ionicons name="business-outline" size={16} color="#7f8c8d" />
-                <Text style={styles.profileDetailText}>
-                  Department: {crData.departmentName || crData.departmentId}
-                </Text>
-              </View>
-              <View style={styles.profileDetailRow}>
-                <Ionicons name="person-outline" size={16} color="#7f8c8d" />
-                <Text style={[styles.profileDetailText, { color: crData.advisorName ? '#2c3e50' : '#e74c3c' }]}>
-                  Staff Advisor: {crData.advisorName || 'Not assigned yet'}
-                </Text>
-              </View>
-            </View>
-          </View >
-        )}
-
-        {/* Menu Grid */}
-        <Text style={styles.sectionTitle}>Quick Access</Text>
-        <View style={styles.menuGrid}>
-          {menuItems.map(item => (
+      {/* Tab Bar */}
+      <View style={styles.tabBar}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 12 }}>
+          {[
+            { id: 'overview', label: 'Overview', icon: 'home' },
+            { id: 'tasks', label: 'To-Do Management', icon: 'list' }
+          ].map(tab => (
             <TouchableOpacity
-              key={item.id}
-              style={[styles.card, { borderColor: item.color + '22' }]}
-              activeOpacity={0.9}
-              onPress={() => router.push(item.screen)}
+              key={tab.id}
+              style={[
+                styles.tab,
+                activeTab === tab.id && styles.tabActive
+              ]}
+              onPress={() => setActiveTab(tab.id)}
             >
-              <View style={[styles.iconContainer, { backgroundColor: item.color + '15' }]}>
-                <Ionicons name={item.icon} size={32} color={item.color} />
-              </View>
-              <Text style={styles.cardTitle}>{item.title}</Text>
-              <Text style={styles.cardDescription}>{item.description}</Text>
-              <View style={styles.arrowContainer}>
-                <Ionicons name="chevron-forward" size={16} color={item.color} />
-              </View>
+              <Ionicons
+                name={tab.icon}
+                size={16}
+                color={activeTab === tab.id ? '#0f5f73' : '#7f8c8d'}
+              />
+              <Text style={[styles.tabLabel, activeTab === tab.id && styles.tabLabelActive]}>
+                {tab.label}
+              </Text>
             </TouchableOpacity>
           ))}
-        </View>
+        </ScrollView>
+      </View>
 
-        {/* Info Section */}
-        <View style={styles.infoSection}>
-          <View style={styles.infoCard}>
-            <Ionicons name="information-circle" size={24} color="#3498db" />
-            <View style={styles.infoTextContainer}>
-              <Text style={styles.infoTitle}>Your Responsibilities</Text>
-              <Text style={styles.infoText}>
-                As a Class Representative, you help coordinate between students and faculty.
-              </Text>
-            </View>
-          </View>
-        </View>
-      </ScrollView >
-    </SafeAreaView >
+      {/* Tab Content */}
+      {activeTab === 'overview' && renderOverviewTab()}
+      {activeTab === 'tasks' && renderTasksTab()}
+    </SafeAreaView>
   );
 };
 
@@ -669,6 +924,33 @@ const styles = StyleSheet.create({
     padding: 8,
     borderRadius: 12,
     backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  tabBar: {
+    backgroundColor: '#fff',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#ecf0f1',
+  },
+  tab: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    marginHorizontal: 6,
+    borderRadius: 20,
+    backgroundColor: '#f8f9fa',
+  },
+  tabActive: {
+    backgroundColor: '#d6eaf8',
+  },
+  tabLabel: {
+    marginLeft: 8,
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#7f8c8d',
+  },
+  tabLabelActive: {
+    color: '#0f5f73',
   },
   scrollContent: {
     paddingHorizontal: 16,
@@ -744,7 +1026,7 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     justifyContent: 'space-between',
   },
-  card: {
+  menuCard: {
     width: '48%',
     backgroundColor: '#ffffff',
     borderRadius: 14,
@@ -759,6 +1041,41 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 4,
   },
+  card: {
+    backgroundColor: '#ffffff',
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 16,
+    shadowColor: '#0b2228',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  statGrid: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    marginTop: 12,
+  },
+  statItem: {
+    alignItems: 'center',
+  },
+  statNumber: {
+    fontSize: 24,
+    fontWeight: '700',
+    color: '#2c3e50',
+  },
+  statGood: {
+    color: '#2ecc71',
+  },
+  statWarning: {
+    color: '#f39c12',
+  },
+  statLabel: {
+    fontSize: 12,
+    color: '#7f8c8d',
+    marginTop: 4,
+  },
   iconContainer: {
     width: 64,
     height: 64,
@@ -767,12 +1084,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 12,
   },
-  cardTitle: {
+  cardTitleSmall: {
     fontSize: 14,
     fontWeight: '700',
     color: '#2c3e50',
     marginBottom: 6,
     textAlign: 'center',
+  },
+  cardTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#2c3e50',
+    marginBottom: 8,
   },
   cardDescription: {
     fontSize: 11,
@@ -809,6 +1132,123 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#2c3e50',
     lineHeight: 18,
+  },
+  // Task-related styles
+  todoHeader: {
+    backgroundColor: '#0f5f73',
+    paddingVertical: 16,
+    paddingHorizontal: 20,
+  },
+  todoHeaderTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  backButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  backText: {
+    color: '#fff',
+    fontSize: 16,
+    marginLeft: 4,
+    fontWeight: '600',
+  },
+  todoHeaderIcons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.15)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+  },
+  todoCountText: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '700',
+    marginLeft: 6,
+  },
+  todoHeaderText: {
+    fontSize: 24,
+    fontWeight: '700',
+    color: '#fff',
+  },
+  todoListContainer: {
+    flex: 1,
+    backgroundColor: '#f8f9fa',
+    paddingHorizontal: 16,
+    paddingTop: 16,
+  },
+  centerContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 40,
+  },
+  taskItemContainer: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    marginBottom: 12,
+    padding: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    elevation: 2,
+  },
+  taskItemCompleted: {
+    backgroundColor: '#f0f9ff',
+  },
+  taskItem: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  taskCheckmark: {
+    marginRight: 12,
+    marginTop: 2,
+  },
+  taskInfo: {
+    flex: 1,
+  },
+  taskTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#2c3e50',
+    lineHeight: 22,
+  },
+  taskTitleCompleted: {
+    textDecorationLine: 'line-through',
+    color: '#95a5a6',
+  },
+  subTasksList: {
+    marginTop: 10,
+    paddingLeft: 8,
+  },
+  subTaskItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  subTaskText: {
+    fontSize: 14,
+    color: '#555',
+    marginLeft: 8,
+    flex: 1,
+  },
+  emptyState: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 60,
+  },
+  emptyStateText: {
+    fontSize: 16,
+    color: '#95a5a6',
+    marginTop: 16,
+    textAlign: 'center',
   },
 });
 

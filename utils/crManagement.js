@@ -1,19 +1,17 @@
-import { 
-  collection, 
-  query, 
-  where, 
-  getDocs, 
-  addDoc, 
-  updateDoc,
-  serverTimestamp,
-  doc
-} from 'firebase/firestore';
-import { 
-  createUserWithEmailAndPassword, 
-  updatePassword,
-  signInWithEmailAndPassword
+import {
+    createUserWithEmailAndPassword
 } from 'firebase/auth';
-import { db, auth } from '../firebase/firebaseConfig';
+import {
+    addDoc,
+    collection,
+    doc,
+    getDocs,
+    query,
+    serverTimestamp,
+    updateDoc,
+    where
+} from 'firebase/firestore';
+import { auth, db } from '../firebase/firebaseConfig';
 
 /**
  * Generate a new CR password in format: FirstName@XXXX
@@ -169,8 +167,10 @@ export const assignClassRepresentative = async (student, facultyId) => {
       name: name,
       email: email,
       year: year,
+      joiningYear: year,
       departmentId: departmentId,
       departmentName: departmentName,
+      facultyId: facultyId,
       assignedAt: serverTimestamp(),
       assignedBy: facultyId,
       active: true,

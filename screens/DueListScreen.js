@@ -1,4 +1,4 @@
-import { Ionicons } from '@expo/vector-icons';
+﻿import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import {
     addDoc,
@@ -8,9 +8,11 @@ import {
     getDoc,
     getDocs,
     onSnapshot,
+    query,
     serverTimestamp,
     setDoc,
-    updateDoc
+    updateDoc,
+    where
 } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
 import {
@@ -93,8 +95,62 @@ const DueListScreen = () => {
                 if (data.isStaffAdvisor) {
                     setUserRole('faculty');
                     const advisorId = user.uid;
+                    const facultyId = user.uid; // Staff Advisor's facultyId is their UID
 
-                    // CORRECT FLOW: Get joining year AND departmentId from staffAdvisors/{advisorId}
+                    // CORRECT FLOW: Find Class Rep whose facultyId matches this advisor's facultyId
+                    try {
+                        console.log('[DueList] ðŸ” Step 1: Looking for Class Rep with facultyId =', facultyId);
+                        
+                        // We need to search across all years and departments
+                        // Let's try the common years first
+                        const years = ['year1', 'year2', 'year3', 'year4'];
+                        const departments = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL'];
+                        
+                        let foundCRData = null;
+                        
+                        for (const year of years) {
+                            for (const dept of departments) {
+                                try {
+                                    const crRef = collection(db, 'classrepresentative', year, `department_${dept}`);
+                                    const q = query(crRef, where('facultyId', '==', facultyId));
+                                    const snapshot = await getDocs(q);
+                                    
+                                    if (!snapshot.empty) {
+                                        const crData = snapshot.docs[0].data();
+                                        console.log('[DueList] âœ… Found Class Rep:', { year, dept, crData });
+                                        foundCRData = crData;
+                                        break;
+                                    }
+                                } catch (e) {
+                                    // Collection might not exist, continue
+                                    continue;
+                                }
+                            }
+                            if (foundCRData) break;
+                        }
+                        
+                        if (foundCRData) {
+                            const joiningYear = foundCRData.joiningYear;
+                            const departmentId = foundCRData.departmentId;
+                            
+                            console.log('[DueList] ðŸ“‹ Step 2: From Class Rep Document:', { joiningYear, departmentId });
+                            
+                            if (joiningYear && departmentId) {
+                                setAdvisorJoiningYear(joiningYear);
+                                const deptCode = resolveDeptCode(departmentId);
+                                setAdvisorDept(deptCode);
+                                setupSubscriptions(advisorId);
+                                fetchStudents(joiningYear, deptCode);
+                                return;
+                            }
+                        } else {
+                            console.log('[DueList] âš ï¸ No Class Rep found with this facultyId');
+                        }
+                    } catch (e) {
+                        console.warn('[DueList] Error querying classrepresentative:', e);
+                    }
+
+                    // Fallback: Use advisedReps from staffAdvisors document
                     try {
                         const saRef = doc(db, 'staffAdvisors', advisorId);
                         const saSnap = await getDoc(saRef);
@@ -105,23 +161,23 @@ const DueListScreen = () => {
                                 const joiningYear = reps[0].joiningYear;
                                 const departmentId = reps[0].departmentId;
                                 
-                                console.log('[DueList] 📋 From staffAdvisors:', { joiningYear, departmentId });
+                                console.log('[DueList] ðŸ“‹ Fallback from staffAdvisors:', { joiningYear, departmentId });
                                 
                                 if (joiningYear && departmentId) {
                                     setAdvisorJoiningYear(joiningYear);
                                     const deptCode = resolveDeptCode(departmentId);
                                     setAdvisorDept(deptCode);
                                     setupSubscriptions(advisorId);
-                                    fetchStudents(joiningYear, deptCode); // Pass resolved deptCode
+                                    fetchStudents(joiningYear, deptCode);
                                     return;
                                 }
                             }
                         }
                     } catch (e) {
-                        console.warn('[DueList] Error reading staffAdvisors:', e);
+                        console.warn('[DueList] Error reading staffAdvisors fallback:', e);
                     }
 
-                    // Fallback: Use faculty data if staffAdvisors data is missing
+                    // Last resort fallback: Use faculty data
                     const dept = resolveDeptCode(data.departmentId || data.department || 'UNKNOWN');
                     const batchYear = data.advisorJoiningYear || data.joiningYear;
                     setAdvisorJoiningYear(batchYear);
@@ -133,6 +189,69 @@ const DueListScreen = () => {
                     router.back();
                 }
             } else {
+                // Class Rep flow: resolve advisorId from classrepresentative collection
+                try {
+                    const currentEmail = user.email?.toLowerCase().trim();
+                    const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
+                    const departments = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL'];
+
+                    let foundCRData = null;
+
+                    for (const year of years) {
+                        for (const dept of departments) {
+                            try {
+                                const crRef = collection(db, 'classrepresentative', year, `department_${dept}`);
+
+                                // Prefer authUid match, fallback to email match
+                                let snapshot = await getDocs(query(crRef, where('authUid', '==', user.uid)));
+
+                                if (snapshot.empty && currentEmail) {
+                                    snapshot = await getDocs(query(crRef, where('email', '==', currentEmail)));
+                                }
+
+                                if (!snapshot.empty) {
+                                    foundCRData = snapshot.docs[0].data();
+                                    console.log('[DueList] âœ… Class Rep found for dues lookup:', { year, dept, foundCRData });
+                                    break;
+                                }
+                            } catch (e) {
+                                // Collection might not exist, continue
+                                continue;
+                            }
+                        }
+                        if (foundCRData) break;
+                    }
+
+                    if (foundCRData) {
+                        const advisorId = foundCRData.facultyId || foundCRData.advisorId || foundCRData.assignedBy;
+                        const joiningYear = foundCRData.joiningYear || foundCRData.year;
+                        const departmentId = foundCRData.departmentId || foundCRData.departmentName || foundCRData.department;
+
+                        if (!advisorId) {
+                            Alert.alert('Not Connected', 'Your account is not linked to a Staff Advisor yet.');
+                            setLoading(false);
+                            return;
+                        }
+
+                        setUserRole('rep');
+                        setUserData(foundCRData);
+
+                        if (joiningYear && departmentId) {
+                            const deptCode = resolveDeptCode(departmentId);
+                            setAdvisorJoiningYear(joiningYear);
+                            setAdvisorDept(deptCode);
+                        }
+
+                        setupSubscriptions(advisorId);
+                        if (joiningYear && departmentId) {
+                            fetchStudents(joiningYear, resolveDeptCode(departmentId));
+                        }
+                        return;
+                    }
+                } catch (e) {
+                    console.warn('[DueList] Error resolving Class Rep advisor:', e);
+                }
+
                 const userRef = doc(db, 'users', user.uid);
                 const userSnap = await getDoc(userRef);
                 if (userSnap.exists()) {
@@ -196,26 +315,29 @@ const DueListScreen = () => {
         }
 
         setFetchingStudents(true);
-        console.log(`[DueList] 🔍 Fetching Students: JoiningYear=${joiningYear}, DeptCode=${deptCode}`);
+        console.log(`[DueList] ðŸ” Step 3: Fetching Students - JoiningYear=${joiningYear}, DeptCode=${deptCode}`);
 
         try {
             // Convert joining year to year document ID
             // e.g., 2023 -> year3
             const yearId = convertJoiningYearToYearId(joiningYear);
-            console.log(`[DueList] Converted ${joiningYear} -> ${yearId}`);
+            console.log(`[DueList] Step 3a: Converted JoiningYear ${joiningYear} -> ${yearId}`);
 
             // Build the correct path with the resolved department code
+            // Path: students/{yearId}/departments/{deptCode}/students
             const studentsPath = `students/${yearId}/departments/${deptCode}/students`;
-            console.log(`[DueList] 📂 Fetching from path: ${studentsPath}`);
+            console.log(`[DueList] Step 3b: Fetching from path: ${studentsPath}`);
 
             // Fetch all student documents from the nested collection
             const studentsRef = collection(db, studentsPath);
             const snapshot = await getDocs(studentsRef);
 
             // DEBUG LOGGING - CRITICAL
-            console.log("Year Doc:", yearId);
-            console.log("Department ID:", deptCode);
-            console.log("Students Snapshot Size:", snapshot.size);
+            console.log('[DueList] Step 3c: Retrieved student documents', {
+                yearDoc: yearId,
+                departmentId: deptCode,
+                studentCount: snapshot.size
+            });
 
             const studentsList = snapshot.docs.map(doc => ({
                 id: doc.id,
@@ -227,10 +349,10 @@ const DueListScreen = () => {
             // Sort by name
             studentsList.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 
-            console.log(`[DueList] ✅ Successfully fetched ${studentsList.length} students from ${yearId}/${deptCode}`);
+            console.log(`[DueList] âœ… Step 3 Complete: Successfully fetched ${studentsList.length} students from ${yearId}/${deptCode}`);
             setStudents(studentsList);
         } catch (error) {
-            console.error('[DueList] ❌ Error fetching students:', error);
+            console.error('[DueList] âŒ Step 3 Failed - Error fetching students:', error);
             Alert.alert('Error', 'Failed to fetch students: ' + error.message);
             setStudents([]);
         } finally {
@@ -276,29 +398,33 @@ const DueListScreen = () => {
                 totalCount: students.length
             };
 
-            // DEBUG LOGGING - CRITICAL
+            // DEBUG LOGGING - Faculty â†’ Class Rep â†’ Students â†’ Due
             const yearLevel = convertJoiningYearToYearId(advisorJoiningYear);
-            console.log("Year Doc:", yearLevel);
-            console.log("Department ID:", advisorDept);
-            console.log("Students Snapshot Size:", students.length);
+            console.log('[DueList] Step 4: Creating Due with students from Faculty â†’ Class Rep â†’ Students flow', {
+                yearDoc: yearLevel,
+                departmentId: advisorDept,
+                studentCount: students.length
+            });
 
             const docRef = await addDoc(duesRef, dueData);
-            console.log(`[DueList] Created Due document ID: ${docRef.id}. Now adding ${students.length} students...`);
+            console.log(`[DueList] Step 4a: Created Due document ID: ${docRef.id}. Now copying ${students.length} students...`);
 
             // Create students subcollection for this due
+            // Each student record: { studentName, hasPaid: false, paidMarkedBy: null, ... }
             const studentBatch = [];
             for (const student of students) {
                 const studentDueRef = doc(db, 'staffAdvisors', advisorId, 'dues', docRef.id, 'students', student.id);
                 studentBatch.push(setDoc(studentDueRef, {
                     studentName: student.name,
                     hasPaid: false,
+                    paidMarkedBy: null,
                     rollNo: student.rollNo || student.rollNumber || ''
                 }));
             }
 
             if (studentBatch.length > 0) {
                 await Promise.all(studentBatch);
-                console.log(`[DueList] Successfully added ${studentBatch.length} students to subcollection.`);
+                console.log(`[DueList] Step 4b: Successfully copied ${studentBatch.length} students to Due subcollection.`);
             }
 
             setNewDueFor('');
@@ -336,9 +462,60 @@ const DueListScreen = () => {
         );
     };
 
-    const handleTogglePayment = async (due, studentId, currentStatus) => {
-        if (userRole !== 'faculty') {
-            Alert.alert('Permission Denied', 'Only Staff Advisors can edit payment status.');
+    const handleClearAllDues = () => {
+        Alert.alert(
+            "Delete All Dues",
+            "Are you sure you want to delete all dues and their payment records? This cannot be undone.",
+            [
+                { text: "Cancel", style: "cancel" },
+                {
+                    text: "Delete All",
+                    style: "destructive",
+                    onPress: async () => {
+                        try {
+                            const advisorId = auth.currentUser.uid;
+                            
+                            // Get all dues
+                            const duesRef = collection(db, 'staffAdvisors', advisorId, 'dues');
+                            const duesSnapshot = await getDocs(duesRef);
+                            
+                            // Delete each due and its students subcollection
+                            for (const dueDoc of duesSnapshot.docs) {
+                                const dueId = dueDoc.id;
+                                
+                                // Delete all students in this due
+                                const studentsRef = collection(db, 'staffAdvisors', advisorId, 'dues', dueId, 'students');
+                                const studentsSnapshot = await getDocs(studentsRef);
+                                
+                                for (const studentDoc of studentsSnapshot.docs) {
+                                    await deleteDoc(studentDoc.ref);
+                                }
+                                
+                                // Delete the due itself
+                                await deleteDoc(doc(db, 'staffAdvisors', advisorId, 'dues', dueId));
+                            }
+                            
+                            console.log('[DueList] âœ… Successfully deleted all dues and their records');
+                            Alert.alert('Success', 'All dues have been deleted.');
+                            // The subscription should automatically refresh the list
+                        } catch (e) {
+                            console.error('Error clearing all dues:', e);
+                            Alert.alert('Error', 'Failed to clear dues: ' + e.message);
+                        }
+                    }
+                }
+            ]
+        );
+    };
+
+    const handleTogglePayment = async (due, studentId, currentStatus, paidMarkedBy) => {
+        if (!userRole) {
+            return;
+        }
+
+        // If Class Rep is trying to toggle a payment marked by advisor, prevent it
+        if (userRole === 'rep' && paidMarkedBy === 'advisor') {
+            Alert.alert('Cannot Modify', 'This payment was marked by the Staff Advisor and cannot be changed.');
             return;
         }
 
@@ -346,8 +523,12 @@ const DueListScreen = () => {
             const studentRef = doc(db, 'staffAdvisors', due.advisorId, 'dues', due.id, 'students', studentId);
             const dueRef = doc(db, 'staffAdvisors', due.advisorId, 'dues', due.id);
 
+            const newMarkedBy = userRole === 'faculty' ? 'advisor' : 'rep';
+            const newPaidStatus = !currentStatus;
+
             await updateDoc(studentRef, {
-                hasPaid: !currentStatus
+                hasPaid: newPaidStatus,
+                paidMarkedBy: newPaidStatus ? newMarkedBy : null
             });
 
             // Update aggregate count on the main due document
@@ -433,24 +614,37 @@ const DueListScreen = () => {
                             ) : dueStudents.length === 0 ? (
                                 <Text style={styles.innerEmptyText}>No student records found.</Text>
                             ) : (
-                                dueStudents.map((student) => (
-                                    <View key={student.id} style={styles.studentItem}>
+                                dueStudents.map((student) => {
+                                    const isLocked = userRole === 'rep' && student.paidMarkedBy === 'advisor';
+                                    return (
+                                    <View key={student.id} style={[styles.studentItem, !student.hasPaid && styles.unpaidStudentItem]}>
                                         <View style={styles.studentInfo}>
                                             <Text style={styles.studentRollNo}>{student.rollNo || '--'}</Text>
-                                            <Text style={styles.studentNameText}>{student.studentName}</Text>
+                                            <Text style={[styles.studentNameText, !student.hasPaid && styles.unpaidStudentName]}>{student.studentName}</Text>
+                                            {isLocked && <Text style={styles.lockedByAdvisor}>Locked by Advisor</Text>}
                                         </View>
-                                        <TouchableOpacity
-                                            onPress={() => handleTogglePayment(due, student.id, student.hasPaid)}
-                                            disabled={userRole !== 'faculty'}
-                                        >
-                                            <Ionicons
-                                                name={student.hasPaid ? "checkbox" : "square-outline"}
-                                                size={32}
-                                                color={student.hasPaid ? "#16a085" : "#ddd"}
-                                            />
-                                        </TouchableOpacity>
+                                        <View style={styles.checkboxContainer}>
+                                            <TouchableOpacity
+                                                onPress={() => handleTogglePayment(due, student.id, student.hasPaid, student.paidMarkedBy)}
+                                                disabled={isLocked}
+                                                activeOpacity={isLocked ? 1 : 0.7}
+                                            >
+                                                <Ionicons
+                                                    name={student.hasPaid ? "checkbox" : "square-outline"}
+                                                    size={32}
+                                                    color={student.hasPaid ? "#16a085" : "#e74c3c"}
+                                                    style={isLocked && { opacity: 0.6 }}
+                                                />
+                                            </TouchableOpacity>
+                                            {isLocked && (
+                                                <View style={styles.lockIcon}>
+                                                    <Ionicons name="lock-closed" size={14} color="#e74c3c" />
+                                                </View>
+                                            )}
+                                        </View>
                                     </View>
-                                ))
+                                    );
+                                })
                             )}
                         </View>
                     </View>
@@ -480,11 +674,6 @@ const DueListScreen = () => {
                     <Text style={styles.headerTitle}>Due Management</Text>
                     <Text style={styles.headerSubtitle}>{advisorDept} - {advisorJoiningYear} Batch</Text>
                 </View>
-                {userRole === 'faculty' && (
-                    <TouchableOpacity onPress={() => setShowAddModal(true)} style={styles.addIconButton}>
-                        <Ionicons name="add" size={30} color="#fff" />
-                    </TouchableOpacity>
-                )}
             </View>
 
             <ScrollView contentContainerStyle={styles.content}>
@@ -492,6 +681,13 @@ const DueListScreen = () => {
                     <TouchableOpacity style={styles.createTaskButton} onPress={() => setShowAddModal(true)}>
                         <Ionicons name="add-circle" size={24} color="#fff" />
                         <Text style={styles.createTaskButtonText}>Create New Due</Text>
+                    </TouchableOpacity>
+                )}
+
+                {userRole === 'faculty' && (
+                    <TouchableOpacity style={styles.deleteAllButton} onPress={handleClearAllDues}>
+                        <Ionicons name="trash" size={20} color="#e74c3c" />
+                        <Text style={styles.deleteAllButtonText}>Delete All Dues</Text>
                     </TouchableOpacity>
                 )}
 
@@ -527,7 +723,7 @@ const DueListScreen = () => {
                             placeholderTextColor="#bdc3c7"
                         />
 
-                        <Text style={styles.inputLabel}>Due Amount (₹)</Text>
+                        <Text style={styles.inputLabel}>Due Amount (â‚¹)</Text>
                         <TextInput
                             style={styles.input}
                             placeholder="e.g. 500"
@@ -599,6 +795,28 @@ const styles = StyleSheet.create({
         color: '#fff',
         fontSize: 16,
         fontWeight: 'bold',
+        marginLeft: 10,
+    },
+    deleteAllButton: {
+        backgroundColor: '#fff',
+        borderColor: '#e74c3c',
+        borderWidth: 1.5,
+        borderRadius: 12,
+        padding: 14,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginBottom: 24,
+        elevation: 2,
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.1,
+        shadowRadius: 3,
+    },
+    deleteAllButtonText: {
+        color: '#e74c3c',
+        fontSize: 15,
+        fontWeight: '600',
         marginLeft: 10,
     },
     sectionHeading: {
@@ -690,8 +908,15 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         justifyContent: 'space-between',
         paddingVertical: 14,
+        paddingHorizontal: 12,
         borderBottomWidth: 1,
         borderBottomColor: '#f5f5f5',
+        borderRadius: 8,
+    },
+    unpaidStudentItem: {
+        backgroundColor: '#ffebee',
+        borderLeftWidth: 4,
+        borderLeftColor: '#e74c3c',
     },
     studentInfo: {
         flex: 1,
@@ -705,6 +930,31 @@ const styles = StyleSheet.create({
         fontSize: 16,
         color: '#2c3e50',
         fontWeight: '500',
+    },
+    unpaidStudentName: {
+        color: '#c0392b',
+        fontWeight: '600',
+    },
+    lockedByAdvisor: {
+        fontSize: 10,
+        color: '#e74c3c',
+        marginTop: 2,
+        fontStyle: 'italic',
+    },
+    checkboxContainer: {
+        position: 'relative',
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    lockIcon: {
+        position: 'absolute',
+        bottom: -4,
+        right: -4,
+        backgroundColor: '#fff',
+        borderRadius: 8,
+        padding: 2,
+        borderWidth: 1,
+        borderColor: '#e74c3c',
     },
     loadingText: {
         marginTop: 12,
@@ -778,7 +1028,14 @@ const styles = StyleSheet.create({
         color: '#fff',
         fontSize: 16,
         fontWeight: 'bold',
-    }
+    },
+    innerEmptyText: {
+        fontSize: 14,
+        color: '#95a5a6',
+        textAlign: 'center',
+        marginTop: 10,
+    },
 });
 
 export default DueListScreen;
+

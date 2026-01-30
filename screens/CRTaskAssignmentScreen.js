@@ -1,17 +1,17 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { collection, doc, getDoc, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
-  Animated,
-  Dimensions,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View
+    ActivityIndicator,
+    Alert,
+    Animated,
+    Dimensions,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TouchableOpacity,
+    View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
@@ -28,6 +28,8 @@ const CRTaskAssignmentScreen = () => {
   const [students, setStudents] = useState([]);
   const [departmentId, setDepartmentId] = useState(null);
   const [collegeId, setCollegeId] = useState(null);
+  const [yearId, setYearId] = useState(null);
+  const [repUid, setRepUid] = useState(null);
   const [expandedTaskId, setExpandedTaskId] = useState(null);
   const [userRole, setUserRole] = useState(null);
 
@@ -40,13 +42,20 @@ const CRTaskAssignmentScreen = () => {
     setAcademicYear(currentYear);
   }, []);
 
+  const buildYearId = (rawYear) => {
+    if (!rawYear) return null;
+    const str = rawYear.toString().trim();
+    if (!str) return null;
+    return str.startsWith('year_') ? str : `year_${str}`;
+  };
+
   useEffect(() => {
-    if (selectedYear && departmentId && collegeId) {
+    if (repUid) {
       const unsubscribe = loadTasks();
       return unsubscribe;
     }
     return undefined;
-  }, [selectedYear, departmentId, collegeId]);
+  }, [repUid]);
 
   const loadCRData = async () => {
     try {
@@ -60,9 +69,12 @@ const CRTaskAssignmentScreen = () => {
 
       const userData = userSnap.data();
       const currentYear = parseInt(userData.currentYear || userData.year_level || 1, 10);
+      const resolvedYearId = buildYearId(userData.yearId || userData.joiningYear || userData.year);
 
       setCollegeId(userData.collegeId || null);
       setDepartmentId(userData.departmentId || userData.departmentCode || null);
+      setYearId(resolvedYearId);
+      setRepUid(authUid);
       setSelectedYear(currentYear);
       setUserRole(userData.role || 'representative');
     } catch (error) {
@@ -71,11 +83,13 @@ const CRTaskAssignmentScreen = () => {
   };
 
   const loadTasks = () => {
-    if (!selectedYear || !departmentId || !collegeId) return;
+    if (!repUid) return;
 
     setLoading(true);
-    const yearId = `year${selectedYear}`;
-    const tasksRef = collection(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments');
+    const tasksRef = query(
+      collection(db, 'todos'),
+      where('assignedTo', '==', repUid)
+    );
 
     const unsubscribe = onSnapshot(tasksRef,
       (snapshot) => {
@@ -83,7 +97,8 @@ const CRTaskAssignmentScreen = () => {
           id: doc.id,
           ...doc.data()
         }));
-        setTasks(tasksData.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)));
+        tasksData.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setTasks(tasksData);
         setLoading(false);
       },
       (error) => {
@@ -114,8 +129,7 @@ const CRTaskAssignmentScreen = () => {
         completionDate: newStatus ? new Date().toISOString() : null
       };
 
-      const yearId = `year${selectedYear}`;
-      const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+      const taskRef = doc(db, 'todos', task.id);
 
       await updateDoc(taskRef, {
         students: updatedStudents,
@@ -127,6 +141,26 @@ const CRTaskAssignmentScreen = () => {
     }
   };
 
+  const handleToggleSubTask = async (task, subTaskIndex) => {
+    try {
+      const updatedSubTasks = [...(task.subTasks || [])];
+      updatedSubTasks[subTaskIndex] = {
+        ...updatedSubTasks[subTaskIndex],
+        completed: !updatedSubTasks[subTaskIndex].completed
+      };
+
+      const taskRef = doc(db, 'todos', task.id);
+
+      await updateDoc(taskRef, {
+        subTasks: updatedSubTasks,
+        updatedAt: serverTimestamp()
+      });
+    } catch (error) {
+      console.error('Error updating subtask:', error);
+      Alert.alert('Error', 'Failed to update subtask status');
+    }
+  };
+
   const handleSelectAll = async (task, shouldComplete) => {
     try {
       const updatedStudents = task.students.map(s => ({
@@ -135,8 +169,7 @@ const CRTaskAssignmentScreen = () => {
         completionDate: shouldComplete ? new Date().toISOString() : null
       }));
 
-      const yearId = `year${selectedYear}`;
-      const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+      const taskRef = doc(db, 'todos', task.id);
 
       await updateDoc(taskRef, {
         students: updatedStudents,
@@ -166,8 +199,15 @@ const CRTaskAssignmentScreen = () => {
 
   const renderTaskItem = (task) => {
     const isExpanded = expandedTaskId === task.id;
-    const completedCount = task.students?.filter(s => s.completed).length || 0;
-    const totalCount = task.students?.length || 0;
+    const hasStudents = task.students && task.students.length > 0;
+    const hasSubTasks = task.subTasks && task.subTasks.length > 0;
+    
+    const completedCount = hasStudents 
+      ? task.students.filter(s => s.completed).length 
+      : hasSubTasks 
+      ? task.subTasks.filter(st => st.completed).length 
+      : 0;
+    const totalCount = hasStudents ? task.students.length : hasSubTasks ? task.subTasks.length : 0;
     const allSelected = totalCount > 0 && completedCount === totalCount;
 
     return (
@@ -224,6 +264,20 @@ const CRTaskAssignmentScreen = () => {
                       name={student.completed ? "checkbox" : "square-outline"}
                       size={28}
                       color={getCheckboxColor(student, task.dueDate)}
+                    />
+                  </TouchableOpacity>
+                </View>
+              ))}
+              {task.subTasks?.map((subtask, index) => (
+                <View key={index} style={styles.studentItem}>
+                  <View style={styles.studentInfo}>
+                    <Text style={styles.studentNameText}>{subtask.title}</Text>
+                  </View>
+                  <TouchableOpacity onPress={() => handleToggleSubTask(task, index)}>
+                    <Ionicons
+                      name={subtask.completed ? "checkbox" : "square-outline"}
+                      size={28}
+                      color={subtask.completed ? "#16a085" : "#ccc"}
                     />
                   </TouchableOpacity>
                 </View>

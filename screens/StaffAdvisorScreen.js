@@ -2,32 +2,32 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where
+    addDoc,
+    collection,
+    deleteDoc,
+    doc,
+    getDoc,
+    getDocs,
+    limit,
+    onSnapshot,
+    query,
+    serverTimestamp,
+    setDoc,
+    updateDoc,
+    where
 } from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
-  FlatList,
-  Modal,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  View
+    ActivityIndicator,
+    Alert,
+    FlatList,
+    Modal,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TextInput,
+    TouchableOpacity,
+    View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
@@ -109,32 +109,81 @@ const StaffAdvisorScreen = () => {
 
       // Check if faculty
       const facultyRef = doc(db, 'faculty', user.uid);
-      const facultySnap = await getDoc(facultyRef);
+      const staffAdvisorRef = doc(db, 'staffAdvisors', user.uid);
+      const [facultySnap, staffAdvisorSnap] = await Promise.all([
+        getDoc(facultyRef),
+        getDoc(staffAdvisorRef)
+      ]);
 
       if (facultySnap.exists()) {
         const data = facultySnap.data();
         setUserData(data);
         setUserRole('faculty');
         setFacultyId(user.uid);
-        if (data.isStaffAdvisor) {
-          // LEGACY CHECK: If faculty doc has isStaffAdvisor=true, we might need to migrate or just use it.
-          // For now, we prioritize the new 'staffAdvisors' collection check below.
-        }
+      }
 
-        // CHECK FACULTY COLLECTION for advisor status (Single Source of Truth)
+      if (staffAdvisorSnap.exists()) {
+        const advisorData = staffAdvisorSnap.data();
+        const deptCode = resolveDeptCode(
+          advisorData.departmentId || advisorData.department || advisorData.departmentName || userData?.departmentId || userData?.department || 'UNKNOWN'
+        );
+        const yearId = advisorData.yearId || buildYearId(advisorData.joiningYear || advisorData.year || advisorData.advisorJoiningYear);
+        const joiningYear = yearId ? yearId.replace('year_', '') : '';
+
+        setIsStaffAdvisor(true);
+        setAdvisorJoiningYear(joiningYear);
+        setAdvisorDept(deptCode);
+        setFacultyId(user.uid);
+
+        await ensureYearDocument({
+          departmentId: deptCode,
+          yearId,
+          advisorId: user.uid,
+          advisorName: advisorData.advisorName || userData?.name
+        });
+
+        setupRealtimeSubscriptions(user.uid, yearId, deptCode);
+      } else if (facultySnap.exists()) {
+        const data = facultySnap.data();
+
+        // CHECK FACULTY COLLECTION for advisor status (Fallback)
         if (data.isStaffAdvisor) {
           console.log('[StaffAdvisor] Found Advisor Status in Faculty Doc:', data);
 
           setIsStaffAdvisor(true);
           const rawYear = data.advisorJoiningYear || data.joiningYear || '';
-          const joiningYear = rawYear.toString().replace('year_', '');
+          const yearId = buildYearId(rawYear);
+          const joiningYear = yearId ? yearId.replace('year_', '') : '';
           setAdvisorJoiningYear(joiningYear);
 
           // Auto-connect and Subscribe
           const deptCode = resolveDeptCode(data.departmentId || data.department || data.departmentCode || data.dept || 'UNKNOWN');
           setAdvisorDept(deptCode);
+
+          await setDoc(
+            staffAdvisorRef,
+            {
+              advisorId: user.uid,
+              advisorName: data.name || data.facultyName || 'Staff Advisor',
+              departmentId: deptCode,
+              departmentName: data.departmentName || data.department || deptCode,
+              joiningYear: joiningYear,
+              yearId: yearId,
+              isStaffAdvisor: true,
+              updatedAt: serverTimestamp()
+            },
+            { merge: true }
+          );
+
+          await ensureYearDocument({
+            departmentId: deptCode,
+            yearId,
+            advisorId: user.uid,
+            advisorName: data.name || data.facultyName
+          });
+
           autoConnectReps(joiningYear, deptCode);
-          setupRealtimeSubscriptions(user.uid, joiningYear, deptCode);
+          setupRealtimeSubscriptions(user.uid, yearId, deptCode);
         } else {
           // If not marked in faculty doc, prompt to enroll
           console.log('[StaffAdvisor] Not marked as Staff Advisor.');
@@ -212,6 +261,30 @@ const StaffAdvisorScreen = () => {
     if (s.includes('CIVIL')) return 'CIVIL';
     if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
     return s;
+  };
+
+  const buildYearId = (rawYear) => {
+    if (!rawYear) return null;
+    const str = rawYear.toString().trim();
+    if (!str) return null;
+    return str.startsWith('year_') ? str : `year_${str}`;
+  };
+
+  const ensureYearDocument = async ({ departmentId, yearId, advisorId, advisorName }) => {
+    if (!departmentId || !yearId || !advisorId) return;
+
+    const yearRef = doc(db, 'todos', departmentId, 'years', yearId);
+    await setDoc(
+      yearRef,
+      {
+        advisorId,
+        advisorName: advisorName || 'Staff Advisor',
+        departmentId,
+        yearId,
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    );
   };
 
   const autoConnectReps = async (year, department) => {
@@ -345,20 +418,28 @@ const StaffAdvisorScreen = () => {
           departmentId: r.departmentId || resolvedCode
         }));
 
+        const yearId = buildYearId(targetYearStr);
         const saData = {
           advisorId: currentUser.uid,
           advisorName: userData?.name || userData?.facultyName || 'Staff Advisor',
           departmentId: resolvedCode,
           departmentName: rawDeptName,
           joiningYear: targetYearStr,
+          yearId: yearId,
           isStaffAdvisor: true,
           advisedReps: advisedRepsData,
           updatedAt: serverTimestamp()
         };
 
         await setDoc(staffAdvisorRef, saData, { merge: true });
+        await ensureYearDocument({
+          departmentId: resolvedCode,
+          yearId,
+          advisorId: currentUser.uid,
+          advisorName: userData?.name || userData?.facultyName
+        });
 
-        setupRealtimeSubscriptions(currentUser.uid, targetYearStr, resolvedCode);
+        setupRealtimeSubscriptions(currentUser.uid, yearId, resolvedCode);
       } else {
         setConnectionStatus('awaiting');
       }
@@ -376,26 +457,22 @@ const StaffAdvisorScreen = () => {
       return () => { };
     }
 
-    const targetYear = year.toString();
+    // Resolve department code
+    const resolvedDept = resolveDeptCode(deptParam || advisorDept || userData?.departmentId || userData?.department);
+    const yearId = buildYearId(year) || `year_${year}`;
+    
+    console.log('[StaffAdvisor] Subscribing to todos path:', { dept: resolvedDept, yearId });
 
-    // Use passed department or fallback to userData - prioritize departmentId
-    const deptCode = deptParam || advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-    const deptDoc = `department_${deptCode}`;
-    const yearSubcol = `year_${targetYear}`;
-
-    console.log('[StaffAdvisor] Subscribing to todos:', deptDoc, '/', yearSubcol);
-
-    // Subscribe to Tasks using new hierarchical structure
-    const tasksRef = collection(db, 'todos', deptDoc, yearSubcol);
+    // Subscribe to Tasks using the correct Firestore path: todos/{deptCode}/{yearId}
+    const tasksRef = collection(db, 'todos', resolvedDept, yearId);
 
     const unsubTasks = onSnapshot(tasksRef, (snap) => {
       const tasksList = snap.docs.map(doc => ({
         id: doc.id,
         ...doc.data(),
-        deptDoc: deptDoc,
-        yearSubcol: yearSubcol
+        deptDoc: resolvedDept,
+        yearSubcol: yearId
       }));
-      // Sort desc by createdAt
       tasksList.sort((a, b) => {
         const tA = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
         const tB = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
@@ -407,10 +484,11 @@ const StaffAdvisorScreen = () => {
     });
 
     // Subscribe to Chat (Client-side sorting to avoid index)
+    const joiningYear = (year || '').toString().replace('year_', '');
     const chatQuery = query(
       collection(db, 'staffAdvisorChats'),
       where('facultyId', '==', fId),
-      where('advisorJoiningYear', '==', targetYear)
+      where('advisorJoiningYear', '==', joiningYear)
     );
 
     const unsubChat = onSnapshot(chatQuery, (snap) => {
@@ -455,13 +533,37 @@ const StaffAdvisorScreen = () => {
 
       await updateDoc(facultyRef, updateData);
 
+      const yearId = buildYearId(joiningYear);
+      const staffAdvisorRef = doc(db, 'staffAdvisors', user.uid);
+      await setDoc(
+        staffAdvisorRef,
+        {
+          advisorId: user.uid,
+          advisorName: userData?.name || userData?.facultyName || 'Staff Advisor',
+          departmentId: resolveDeptCode(deptCode),
+          departmentName: deptName,
+          joiningYear: joiningYear.toString(),
+          yearId: yearId,
+          isStaffAdvisor: true,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      await ensureYearDocument({
+        departmentId: resolveDeptCode(deptCode),
+        yearId,
+        advisorId: user.uid,
+        advisorName: userData?.name || userData?.facultyName
+      });
+
       setIsStaffAdvisor(true);
       setAdvisorJoiningYear(joiningYear);
       setShowYearInput(false);
       setFacultyId(user.uid);
 
       autoConnectReps(joiningYear, deptCode);
-      setupRealtimeSubscriptions(user.uid, joiningYear, deptCode);
+      setupRealtimeSubscriptions(user.uid, yearId, resolveDeptCode(deptCode));
 
       Alert.alert('Success', `You are now connected as Staff Advisor for the ${joiningYear} batch.`);
     } catch (error) {
@@ -479,17 +581,26 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-      const deptDoc = `department_${deptCode}`;
-      const yearSubcol = `year_${advisorJoiningYear}`;
+      const assignedRep = connectedReps?.[0];
+      const assignedRepId = assignedRep?.repId || assignedRep?.id || null;
 
-      await addDoc(collection(db, 'todos', deptDoc, yearSubcol), {
+      if (!assignedRepId) {
+        Alert.alert('Configuration Error', 'No Class Representative assigned for this advisor.');
+        return;
+      }
+
+      // Use the correct Firestore path: todos/{deptCode}/year_{year}
+      const resolvedDept = resolveDeptCode(advisorDept || userData?.departmentId || userData?.department);
+      const yearId = buildYearId(advisorJoiningYear) || `year_${advisorJoiningYear}`;
+      
+      await addDoc(collection(db, 'todos', resolvedDept, yearId), {
         title: newTaskTitle.trim(),
         subTasks: newSubTasks,
         status: 'pending',
         lockedByAdvisor: false,
         createdBy: auth.currentUser?.uid,
         completedBy: null,
+        assignedTo: assignedRepId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
@@ -531,11 +642,8 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-      const deptDoc = `department_${deptCode}`;
-      const yearSubcol = `year_${advisorJoiningYear}`;
-
-      const taskRef = doc(db, 'todos', deptDoc, yearSubcol, editingTask.id);
+      // Use the correct Firestore path with stored deptDoc and yearSubcol
+      const taskRef = doc(db, 'todos', editingTask.deptDoc, editingTask.yearSubcol, editingTask.id);
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
         subTasks: newSubTasks,
@@ -553,7 +661,7 @@ const StaffAdvisorScreen = () => {
     }
   };
 
-  const handleDeleteTask = (taskId) => {
+  const handleDeleteTask = (task) => {
     if (userRole !== 'faculty') {
       Alert.alert('Permission Denied', 'Only Staff Advisors can delete tasks.');
       return;
@@ -567,11 +675,8 @@ const StaffAdvisorScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-              const deptDoc = `department_${deptCode}`;
-              const yearSubcol = `year_${advisorJoiningYear}`;
-
-              await deleteDoc(doc(db, 'todos', deptDoc, yearSubcol, taskId));
+              // Use the correct Firestore path with stored deptDoc and yearSubcol
+              await deleteDoc(doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id));
             } catch (error) {
               console.error('Error deleting task:', error);
               Alert.alert('Error', 'Failed to delete task');
@@ -585,11 +690,8 @@ const StaffAdvisorScreen = () => {
 
   const handleToggleTaskStatus = async (task) => {
     try {
-      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-      const deptDoc = task.deptDoc || `department_${deptCode}`;
-      const yearSubcol = task.yearSubcol || `year_${advisorJoiningYear}`;
-
-      const taskRef = doc(db, 'todos', deptDoc, yearSubcol, task.id);
+      // Use the correct Firestore path with stored deptDoc and yearSubcol
+      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
       const newStatus = task.status === 'completed' ? 'pending' : 'completed';
 
       // If marking as completed, also mark all subtasks as completed (optional but helpful)
@@ -613,11 +715,8 @@ const StaffAdvisorScreen = () => {
 
   const handleToggleSubTask = async (task, subTaskIndex) => {
     try {
-      const deptCode = advisorDept || resolveDeptCode(userData?.departmentId || userData?.department || 'UNKNOWN');
-      const deptDoc = task.deptDoc || `department_${deptCode}`;
-      const yearSubcol = task.yearSubcol || `year_${advisorJoiningYear}`;
-
-      const taskRef = doc(db, 'todos', deptDoc, yearSubcol, task.id);
+      // Use the correct Firestore path with stored deptDoc and yearSubcol
+      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
       const updatedSubTasks = [...(task.subTasks || [])];
       updatedSubTasks[subTaskIndex] = {
         ...updatedSubTasks[subTaskIndex],
@@ -810,7 +909,7 @@ const StaffAdvisorScreen = () => {
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.actionButton}
-                    onPress={() => handleDeleteTask(item.id)}
+                    onPress={() => handleDeleteTask(item)}
                   >
                     <Ionicons name="trash-outline" size={18} color="#e74c3c" />
                   </TouchableOpacity>

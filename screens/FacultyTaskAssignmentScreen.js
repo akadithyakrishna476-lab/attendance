@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, query, serverTimestamp, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
@@ -36,6 +36,9 @@ const FacultyTaskAssignmentScreen = () => {
     const [students, setStudents] = useState([]);
     const [departmentId, setDepartmentId] = useState(null);
     const [collegeId, setCollegeId] = useState(null);
+    const [advisorYearId, setAdvisorYearId] = useState(null);
+    const [assignedRepId, setAssignedRepId] = useState(null);
+    const [assignedRepName, setAssignedRepName] = useState('');
     const [expandedTaskId, setExpandedTaskId] = useState(null);
     const [editingTask, setEditingTask] = useState(null);
     const [userRole, setUserRole] = useState(null);
@@ -50,12 +53,12 @@ const FacultyTaskAssignmentScreen = () => {
     }, []);
 
     useEffect(() => {
-        if (selectedYear && departmentId && collegeId) {
+        if (auth.currentUser?.uid) {
             const unsubscribe = loadTasks();
             return unsubscribe;
         }
         return undefined;
-    }, [selectedYear, departmentId, collegeId]);
+    }, [auth.currentUser?.uid]);
 
     // Real-time student fetching
     useEffect(() => {
@@ -109,14 +112,31 @@ const FacultyTaskAssignmentScreen = () => {
 
             const userRef = doc(db, 'users', currentUser.uid);
             const facultyRef = doc(db, 'faculty', currentUser.uid);
-            const [userSnap, facultySnap] = await Promise.all([getDoc(userRef), getDoc(facultyRef)]);
+            const staffAdvisorRef = doc(db, 'staffAdvisors', currentUser.uid);
+            const [userSnap, facultySnap, staffAdvisorSnap] = await Promise.all([
+                getDoc(userRef),
+                getDoc(facultyRef),
+                getDoc(staffAdvisorRef)
+            ]);
 
             const userData = userSnap.exists() ? userSnap.data() : {};
             const facultyData = facultySnap.exists() ? facultySnap.data() : {};
 
+            const staffAdvisorData = staffAdvisorSnap.exists() ? staffAdvisorSnap.data() : {};
+
             const resolvedCollegeId = userData.collegeId || facultyData.collegeId || null;
-            let resolvedDepartmentId = userData.departmentId || userData.departmentCode || facultyData.departmentId || facultyData.departmentCode || null;
-            const resolvedDepartmentName = userData.departmentName || facultyData.departmentName || '';
+            let resolvedDepartmentId =
+                staffAdvisorData.departmentId ||
+                userData.departmentId ||
+                userData.departmentCode ||
+                facultyData.departmentId ||
+                facultyData.departmentCode ||
+                null;
+            const resolvedDepartmentName =
+                staffAdvisorData.departmentName ||
+                userData.departmentName ||
+                facultyData.departmentName ||
+                '';
 
             if (resolvedDepartmentId && resolvedDepartmentId.length > 10) {
                 if (resolvedDepartmentName.toLowerCase().includes('information technology')) {
@@ -126,20 +146,33 @@ const FacultyTaskAssignmentScreen = () => {
                 }
             }
 
+            const resolvedYearId = staffAdvisorData.yearId || null;
+
             setCollegeId(resolvedCollegeId);
             setDepartmentId(resolvedDepartmentId);
+            setAdvisorYearId(resolvedYearId);
             setUserRole(userData.role || facultyData.role || 'student');
+
+            const advisedReps = Array.isArray(staffAdvisorData.advisedReps) ? staffAdvisorData.advisedReps : [];
+            const preferredRep = advisedReps.find(rep =>
+                (rep.joiningYear?.toString() || '') === (staffAdvisorData.joiningYear?.toString() || '')
+            ) || advisedReps[0] || null;
+
+            setAssignedRepId(preferredRep?.repId || null);
+            setAssignedRepName(preferredRep?.repName || preferredRep?.name || '');
         } catch (error) {
             console.error('Error loading faculty data:', error);
         }
     };
 
     const loadTasks = () => {
-        if (!selectedYear || !departmentId || !collegeId) return;
+        if (!auth.currentUser?.uid) return;
 
         setLoading(true);
-        const yearId = `year${selectedYear}`;
-        const tasksRef = collection(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments');
+        const tasksRef = query(
+            collection(db, 'todos'),
+            where('advisorId', '==', auth.currentUser.uid)
+        );
 
         const unsubscribe = onSnapshot(tasksRef,
             (snapshot) => {
@@ -147,7 +180,8 @@ const FacultyTaskAssignmentScreen = () => {
                     id: doc.id,
                     ...doc.data()
                 }));
-                setTasks(tasksData.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)));
+                tasksData.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+                setTasks(tasksData);
                 setLoading(false);
             },
             (error) => {
@@ -181,8 +215,7 @@ const FacultyTaskAssignmentScreen = () => {
                     onPress: async () => {
                         try {
                             setLoading(true);
-                            const yearId = `year${selectedYear}`;
-                            const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+                            const taskRef = doc(db, 'todos', task.id);
                             await deleteDoc(taskRef);
                             Alert.alert('Success', 'Task deleted successfully');
                         } catch (error) {
@@ -216,11 +249,10 @@ const FacultyTaskAssignmentScreen = () => {
                     onPress: async () => {
                         try {
                             setLoading(true);
-                            const yearId = `year${selectedYear}`;
                             const batch = writeBatch(db);
 
                             tasks.forEach(task => {
-                                const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+                                const taskRef = doc(db, 'todos', task.id);
                                 batch.delete(taskRef);
                             });
 
@@ -322,6 +354,11 @@ const FacultyTaskAssignmentScreen = () => {
                 return;
             }
 
+            if (!assignedRepId) {
+                Alert.alert('Configuration Error', 'No Class Representative assigned for this advisor.');
+                return;
+            }
+
             setLoading(true);
 
             const assignedStudentsList = students.map(student => ({
@@ -350,17 +387,20 @@ const FacultyTaskAssignmentScreen = () => {
                 description: taskDescription.trim() || '',
                 startDate: startDate.trim(),
                 dueDate: dueDate.trim(),
-                createdBy: auth.currentUser.uid,
+                advisorId: auth.currentUser.uid,
                 updatedAt: serverTimestamp(),
                 year: selectedYear,
                 departmentId: departmentId,
-                assignedTo: allStudentIds,
+                assignedStudents: allStudentIds,
                 students: assignedStudentsList,
-                status: 'active'
+                subTasks: editingTask?.subTasks || [],
+                status: 'active',
+                lockedByAdvisor: editingTask?.lockedByAdvisor ?? false,
+                completedBy: editingTask?.completedBy ?? null,
+                assignedTo: assignedRepId
             };
 
-            const yearId = `year${selectedYear}`;
-            const tasksCollectionRef = collection(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments');
+            const tasksCollectionRef = collection(db, 'todos');
 
             if (editingTask) {
                 const taskDocRef = doc(tasksCollectionRef, editingTask.id);
@@ -400,8 +440,7 @@ const FacultyTaskAssignmentScreen = () => {
                 completionDate: newStatus ? new Date().toISOString() : null
             };
 
-            const yearId = `year${selectedYear}`;
-            const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+            const taskRef = doc(db, 'todos', task.id);
 
             await updateDoc(taskRef, {
                 students: updatedStudents,
@@ -421,8 +460,7 @@ const FacultyTaskAssignmentScreen = () => {
                 completionDate: shouldComplete ? new Date().toISOString() : null
             }));
 
-            const yearId = `year${selectedYear}`;
-            const taskRef = doc(db, 'colleges', collegeId, 'departments', departmentId, 'years', yearId, 'taskAssignments', task.id);
+            const taskRef = doc(db, 'todos', task.id);
 
             await updateDoc(taskRef, {
                 students: updatedStudents,
