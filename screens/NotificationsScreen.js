@@ -1,7 +1,8 @@
-import { collection, doc, onSnapshot, updateDoc, arrayUnion, writeBatch } from 'firebase/firestore';
+import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { arrayUnion, collection, doc, onSnapshot, updateDoc, writeBatch } from 'firebase/firestore';
 import React, { useEffect, useState } from 'react';
 import { FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { fetchUserRole } from '../utils/authHelpers';
@@ -79,6 +80,8 @@ const NotificationsScreen = () => {
         const roleNormalized = normalizeRole(userRole);
         if (roleNormalized === 'faculty') {
           if (n.facultyDeleted) return false;
+          // Strict Isolation: Faculty only see notifications for things they sent
+          if (n.facultyUid && n.facultyUid !== auth.currentUser?.uid) return false;
         } else if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
           if (n.deletedByUids && Array.isArray(n.deletedByUids) && n.deletedByUids.includes(auth.currentUser?.uid)) {
             return false;

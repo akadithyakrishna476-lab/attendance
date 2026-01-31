@@ -4,7 +4,6 @@ import { useNavigation } from 'expo-router';
 import {
   addDoc,
   collection,
-  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -39,6 +38,7 @@ const resolveDeptCode = (raw) => {
   if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
   if (s.includes('CIVIL')) return 'CIVIL';
   if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
+  if (s.includes('ARTIFICIAL INTELLIGENCE') || s === 'AIDS' || s === 'AI') return 'AIDS';
   return s;
 };
 
@@ -75,6 +75,7 @@ const TodoListScreen = () => {
   const [userData, setUserData] = useState(null);
   const [noAdvisor, setNoAdvisor] = useState(false);
   const [hiddenTaskCount, setHiddenTaskCount] = useState(0);
+  const [connectedReps, setConnectedReps] = useState([]);
 
   // Edit State
   const [editingTask, setEditingTask] = useState(null);
@@ -115,93 +116,87 @@ const TodoListScreen = () => {
           setAdvisorJoiningYear(data.advisorJoiningYear);
           const facultyDeptRaw = data.departmentId || data.department || data.departmentCode || 'UNKNOWN';
           const facultyDept = resolveDeptCode(facultyDeptRaw);
+
+          // Fetch connected reps for faculty
+          const saRef = doc(db, 'staffAdvisors', user.uid);
+          const saSnap = await getDoc(saRef);
+          if (saSnap.exists()) {
+            setConnectedReps(saSnap.data().advisedReps || []);
+          }
+
           setupRealtimeSubscriptions(user.uid, data.advisorJoiningYear, facultyDept);
         } else {
           console.warn('[TodoList] Faculty user is not a Staff Advisor or missing batch year');
           setLoading(false);
         }
       } else {
-        // Check if Rep (in users collection)
-        const userDocRef = doc(db, 'users', user.uid);
-        const userSnap = await getDoc(userDocRef);
+        // Rep flow: resolve advisorId from classrepresentative collection (DueList Robust Pattern)
+        try {
+          const currentEmail = user.email?.toLowerCase().trim();
+          const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
+          const departments = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AIDS'];
 
-        let uYear, uDept;
+          let foundCRData = null;
 
-        if (userSnap.exists()) {
-          const data = userSnap.data();
-          console.log('[TodoList] Resolved Role: rep');
-          setUserData(data);
-          setUserRole('rep');
+          for (const year of years) {
+            for (const dept of departments) {
+              try {
+                const crRef = collection(db, 'classrepresentative', year, `department_${dept}`);
 
-          uYear = data.joiningYear || data.year || data.batch || data.admissionYear;
-          uDept = data.department || data.departmentCode || data.departmentId || data.dept || data.deptCode;
-          // PRIORITY: Check for Persisted Advisor Link
-          if (data.linkedStaffAdvisorId) {
-            console.log('[TodoList] Found stored Staff Advisor Link:', data.linkedStaffAdvisorId);
-            setFacultyId(data.linkedStaffAdvisorId);
-            setAdvisorName(data.linkedStaffAdvisorName || 'Staff Advisor');
-            // Use stored year or own year
-            const advYear = data.advisorJoiningYear || data.joiningYear;
-            setAdvisorJoiningYear(advYear);
-            const repDeptRaw = data.departmentId || data.department || data.departmentCode || 'UNKNOWN';
-            const repDept = resolveDeptCode(repDeptRaw);
-            console.log('[TodoList] Using stored Advisor link. Year:', advYear, 'Dept:', repDept);
-            setupRealtimeSubscriptions(data.linkedStaffAdvisorId, advYear, repDept);
+                // Try authUid match first, then email
+                let snapshot = await getDocs(query(crRef, where('authUid', '==', user.uid)));
+                if (snapshot.empty && currentEmail) {
+                  snapshot = await getDocs(query(crRef, where('email', '==', currentEmail)));
+                }
+
+                if (!snapshot.empty) {
+                  foundCRData = snapshot.docs[0].data();
+                  console.log(`[TodoList] Found Class Rep link in ${year}/${dept}:`, foundCRData);
+                  break;
+                }
+              } catch (e) { continue; }
+            }
+            if (foundCRData) break;
+          }
+
+          if (foundCRData) {
+            const advisorId = foundCRData.facultyId || foundCRData.advisorId || foundCRData.assignedBy;
+            const joiningYear = foundCRData.joiningYear || foundCRData.year;
+            const departmentId = foundCRData.departmentId || foundCRData.departmentName || foundCRData.department;
+
+            if (!advisorId) {
+              console.warn('[TodoList] Rep found but no facultyId/advisorId linked.');
+              setNoAdvisor(true);
+              setLoading(false);
+              return;
+            }
+
+            console.log('[TodoList] Authentically resolved Advisor ID:', advisorId);
+            setUserRole('rep');
+            setUserData(foundCRData);
+            setFacultyId(advisorId);
+            setAdvisorJoiningYear(joiningYear);
+            const resolvedDept = resolveDeptCode(departmentId);
+            setAdvisorDept(resolvedDept);
+
+            // Fetch advisor name
+            const facultyRef = doc(db, 'faculty', advisorId);
+            const facultySnap = await getDoc(facultyRef);
+            if (facultySnap.exists()) {
+              setAdvisorName(facultySnap.data().name || facultySnap.data().facultyName || 'Staff Advisor');
+            }
+
+            setupRealtimeSubscriptions(advisorId, joiningYear, resolvedDept);
             return;
           }
-        } else {
-          setUserRole('rep');
-          console.log('[TodoList] Resolved Role: rep (user not in users collection, checking students)');
+        } catch (e) {
+          console.error('[TodoList] Error resolving Rep connection:', e);
         }
 
-        // Attempt 1: Try with Users collection data
-        let advisorFound = false;
-        if (uYear && uDept) {
-          console.log('[TodoList] Trying with Users data:', { uYear, uDept });
-          advisorFound = await findAdvisor(uYear, uDept, false); // Don't set error yet
-        }
-
-        if (advisorFound) return;
-
-        console.log('[TodoList] Users data match failed or incomplete. Checking students collection...');
-
-        // Attempt 2: Check 'students' collection group
-        const studentsQuery = query(
-          collectionGroup(db, 'students'),
-          where('email', '==', user.email)
-        );
-
-        const studentsSnap = await getDocs(studentsQuery);
-        if (!studentsSnap.empty) {
-          const studentData = studentsSnap.docs[0].data();
-          console.log('[TodoList] Found data in students collection:', studentData);
-
-          const sYear = studentData.joiningYear || studentData.year || studentData.batch;
-          // Check all possible department fields including departmentName which is common in manual entries
-          const sDept = studentData.departmentName || studentData.department || studentData.departmentCode || studentData.dept || studentData.departmentId;
-
-          // MERGE DATA: Use Student data if available, otherwise fallback to User data
-          const finalYear = sYear || uYear;
-          const finalDept = sDept || uDept;
-
-          if (finalYear && finalDept) {
-            console.log('[TodoList] Trying with Combined data:', { finalYear, finalDept });
-            await findAdvisor(finalYear, finalDept, true); // Set error if fails this time
-            return;
-          }
-        }
-
-        console.warn('[TodoList] Rep profile incomplete and no advisor found via fallback.');
-
-        // LAST RESORT: Try subscribing with whatever data we have
-        if (uYear && uDept) {
-          console.log('[TodoList] Subscribing with User Profile data as fallback.');
-          const resolvedDept = resolveDeptCode(uDept);
-          setupRealtimeSubscriptions(null, uYear, resolvedDept);
-        } else {
-          setNoAdvisor(true);
-          setLoading(false);
-        }
+        // Fallback or No Advisor found
+        console.warn('[TodoList] Could not resolve authoritative Advisor link.');
+        setNoAdvisor(true);
+        setLoading(false);
       }
     } catch (error) {
       console.error('[TodoList] Error in loadUserStatus:', error);
@@ -339,37 +334,39 @@ const TodoListScreen = () => {
   const setupRealtimeSubscriptions = (fId, year, dept) => {
     console.log('[TodoList] Subscribing to tasks for Advisor:', fId, 'Year:', year, 'Dept:', dept);
 
-    // Use the passed department parameter or fall back to userData
-    const deptRaw = dept || userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
-    const departmentCode = resolveDeptCode(deptRaw);
-    const deptDoc = `department_${departmentCode}`;
-    // Ensure year is converted to string for consistent path construction
-    const yearValue = year ? year.toString() : 'UNKNOWN';
-    const yearSubcol = `year_${yearValue}`;
+    const resolvedDept = resolveDeptCode(dept || userData?.departmentId || userData?.department);
+    const yearStr = year ? year.toString() : 'UNKNOWN';
 
-    console.log('[TodoList] DEBUG PATH: todos /', deptDoc, '/', yearSubcol);
-    console.log('[TodoList] Current Role:', userRole, 'UID:', auth.currentUser?.uid);
+    console.log('[TodoList] Task Filter Debug:', {
+      resolvedDept,
+      yearStr,
+      currentUserUid: auth.currentUser?.uid,
+      userRole
+    });
 
-    // Query hierarchical structure
-    const tasksRef = collection(db, 'todos', deptDoc, yearSubcol);
+    let tasksQuery;
+    if (userRole === 'faculty') {
+      tasksQuery = query(
+        collection(db, 'todos'),
+        where('advisorId', '==', fId)
+      );
+    } else {
+      // For Rep: Link by advisorId (Authoritative Link)
+      console.log('[TodoList] Subscribing with advisorId key:', fId);
+      tasksQuery = query(
+        collection(db, 'todos'),
+        where('advisorId', '==', fId)
+      );
+    }
 
-    const unsubscribe = onSnapshot(tasksRef, (snap) => {
-      console.log(`[TodoList] Snapshot received for path: todos/${deptDoc}/${yearSubcol}`);
-      console.log(`[TodoList] Found ${snap.size} tasks in Firestore.`);
+    const unsubscribe = onSnapshot(tasksQuery, (snap) => {
+      console.log(`[TodoList] Received ${snap.size} tasks for filter.`);
+      const tasksList = snap.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        completed: doc.data().status === 'completed'
+      }));
 
-      const tasksList = snap.docs
-        .map(doc => {
-          const data = doc.data();
-          return {
-            id: doc.id,
-            ...data,
-            completed: data.status === 'completed',
-            deptDoc: deptDoc,  // Store for later operations
-            yearSubcol: yearSubcol
-          };
-        });
-
-      console.log(`[TodoList] ${tasksList.length} tasks loaded.`);
       setTasks(tasksList);
       setLoading(false);
     }, (error) => {
@@ -387,18 +384,26 @@ const TodoListScreen = () => {
     }
 
     try {
-      const deptRaw = userData?.departmentId || userData?.department || userData?.departmentCode || 'UNKNOWN';
-      const departmentCode = resolveDeptCode(deptRaw);
-      const deptDoc = `department_${departmentCode}`;
-      const yearValue = advisorJoiningYear ? advisorJoiningYear.toString() : 'UNKNOWN';
-      const yearSubcol = `year_${yearValue}`;
+      const resolvedDept = resolveDeptCode(userData?.departmentId || userData?.department);
+      const yearStr = advisorJoiningYear ? advisorJoiningYear.toString() : 'UNKNOWN';
 
-      await addDoc(collection(db, 'todos', deptDoc, yearSubcol), {
+      const assignedRepId = connectedReps?.[0]?.repId || null;
+
+      if (!assignedRepId) {
+        Alert.alert('Configuration Error', 'No Class Representative connected to you. Please check your Staff Advisor Portal.');
+        return;
+      }
+
+      await addDoc(collection(db, 'todos'), {
         title: newTaskTitle.trim(),
         subTasks: newSubTasks,
         status: 'pending',
         lockedByAdvisor: false,
         createdBy: auth.currentUser?.uid,
+        advisorId: auth.currentUser?.uid,
+        assignedDept: resolvedDept,
+        assignedYear: yearStr,
+        assignedRepId: assignedRepId,
         completedBy: null,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
@@ -441,7 +446,7 @@ const TodoListScreen = () => {
     }
 
     try {
-      const taskRef = doc(db, 'todos', editingTask.deptDoc, editingTask.yearSubcol, editingTask.id);
+      const taskRef = doc(db, 'todos', editingTask.id);
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
         subTasks: newSubTasks,
@@ -470,7 +475,7 @@ const TodoListScreen = () => {
     }
 
     try {
-      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const taskRef = doc(db, 'todos', task.id);
       const newStatus = task.completed ? 'pending' : 'completed';
 
       const updatedSubTasks = task.subTasks
@@ -510,7 +515,7 @@ const TodoListScreen = () => {
     }
 
     try {
-      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const taskRef = doc(db, 'todos', task.id);
       const updatedSubTasks = [...(task.subTasks || [])];
       updatedSubTasks[subTaskIndex] = {
         ...updatedSubTasks[subTaskIndex],
@@ -551,7 +556,7 @@ const TodoListScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+              const taskRef = doc(db, 'todos', task.id);
               const updatedSubTasks = [...(task.subTasks || [])];
               updatedSubTasks.splice(subTaskIndex, 1);
 
@@ -584,7 +589,7 @@ const TodoListScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              await deleteDoc(doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id));
+              await deleteDoc(doc(db, 'todos', task.id));
             } catch (error) {
               console.error('Error deleting task:', error);
               Alert.alert('Error', 'Failed to delete task');

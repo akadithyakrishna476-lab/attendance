@@ -2,32 +2,32 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import {
-    addDoc,
-    collection,
-    deleteDoc,
-    doc,
-    getDoc,
-    getDocs,
-    limit,
-    onSnapshot,
-    query,
-    serverTimestamp,
-    setDoc,
-    updateDoc,
-    where
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where
 } from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-    ActivityIndicator,
-    Alert,
-    FlatList,
-    Modal,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View
+  ActivityIndicator,
+  Alert,
+  FlatList,
+  Modal,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
@@ -260,6 +260,7 @@ const StaffAdvisorScreen = () => {
     if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
     if (s.includes('CIVIL')) return 'CIVIL';
     if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
+    if (s.includes('ARTIFICIAL INTELLIGENCE') || s === 'AIDS' || s === 'AI') return 'AIDS';
     return s;
   };
 
@@ -319,38 +320,52 @@ const StaffAdvisorScreen = () => {
 
       let foundRepsList = [];
 
-      // 4. Search "classrepresentative" collection (Deep Scan)
-      const years = ['year_1', 'year_2', 'year_3', 'year_4'];
+      // 4. Search "classrepresentative" collection (Authoritative Link - DueList Pattern)
+      const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
+      const deptsArray = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AIDS'];
+      const currentFacultyId = auth.currentUser?.uid;
       for (const y of years) {
-        for (const collName of collectionVariations) {
+        for (const d of deptsArray) {
+          const collName = `department_${d}`;
           try {
             const crRef = collection(db, 'classrepresentative', y, collName);
-            const crSnap = await getDocs(crRef);
+            const q = query(crRef, where('facultyId', '==', currentFacultyId));
+            const crSnap = await getDocs(q);
 
             if (!crSnap.empty) {
-              console.log(`[StaffAdvisor] Found entries in ${y}/${collName}`);
-              crSnap.docs.forEach(doc => {
-                const crData = doc.data();
-                if (crData.active === false) return;
+              console.log(`[StaffAdvisor] Found authoritative Rep link in ${y}/${d}`);
+              for (const docSnap of crSnap.docs) {
+                const crData = docSnap.data();
+                if (crData.active === false) continue;
 
-                const repYear = crData.joiningYear;
-                const yearMatches = (repYear == targetYearInt || repYear?.toString() == targetYearStr);
 
-                if (yearMatches) {
-                  const rId = crData.studentId || crData.id || doc.id;
-                  if (!foundRepsList.some(r => r.repId === rId)) {
+                if (true) { // Using authoritative facultyId link
+                  // CRITICAL: Try to find the AUTH UID for this Rep using their email
+                  let authUid = crData.studentId || crData.id || docSnap.id;
+                  const repEmail = (crData.email || '').toLowerCase().trim();
+
+                  if (repEmail) {
+                    const userQuery = query(collection(db, 'users'), where('email', '==', repEmail), limit(1));
+                    const userSnap = await getDocs(userQuery);
+                    if (!userSnap.empty) {
+                      authUid = userSnap.docs[0].id;
+                      console.log(`[StaffAdvisor] Resolved Auth UID for ${repEmail}: ${authUid}`);
+                    }
+                  }
+
+                  if (!foundRepsList.some(r => r.repId === authUid)) {
                     foundRepsList.push({
-                      id: doc.id,
-                      repId: rId,
+                      id: docSnap.id,
+                      repId: authUid,
                       repName: crData.name || crData.repName || 'Unknown Rep',
-                      departmentId: resolvedCode,
-                      departmentName: rawDeptName,
-                      joiningYear: targetYearInt,
+                      departmentId: d,
+                      joiningYear: crData.joiningYear || targetYearInt,
+                      email: repEmail,
                       ...crData
                     });
                   }
                 }
-              });
+              }
             }
           } catch (e) {
             // Silently skip non-existent paths
@@ -361,8 +376,7 @@ const StaffAdvisorScreen = () => {
       // 5. Search "users" collection (Broad Query)
       try {
         const usersRef = collection(db, 'users');
-        // We query for any active rep markers
-        const q1 = query(usersRef, where('role', 'in', ['CR', 'cr', 'representative']));
+        const q1 = query(usersRef, where('role', 'in', ['CR', 'cr', 'representative', 'Rep', 'rep']));
         const q2 = query(usersRef, where('isRepresentative', '==', true));
 
         const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
@@ -378,6 +392,7 @@ const StaffAdvisorScreen = () => {
           const userDeptCode = (data.departmentCode || '').toString().toUpperCase().trim();
           const userDeptName = (data.department || data.departmentName || '').toString().toUpperCase().trim();
           const userYear = data.joiningYear;
+          const userEmail = (data.email || '').toLowerCase().trim();
 
           const yearMatches = (userYear == targetYearInt || userYear?.toString() == targetYearStr);
           const deptMatches = deptVariations.some(v =>
@@ -385,8 +400,15 @@ const StaffAdvisorScreen = () => {
           );
 
           if (yearMatches && deptMatches) {
-            if (!foundRepsList.some(r => r.repId === doc.id)) {
-              console.log(`[StaffAdvisor] User Match Found: ${data.name}`);
+            // Check if already found by email to avoid duplicates but ensure Auth UID is used
+            const existingIdx = foundRepsList.findIndex(r => (r.email && r.email === userEmail) || r.repId === doc.id);
+
+            if (existingIdx !== -1) {
+              console.log(`[StaffAdvisor] Updating existing rep entry to Auth UID for: ${data.name}`);
+              foundRepsList[existingIdx].repId = doc.id; // Ensure Auth UID
+              foundRepsList[existingIdx].repName = data.name;
+            } else {
+              console.log(`[StaffAdvisor] New User Match Found: ${data.name} (UID: ${doc.id})`);
               foundRepsList.push({
                 id: doc.id,
                 repId: doc.id,
@@ -394,6 +416,7 @@ const StaffAdvisorScreen = () => {
                 departmentId: resolvedCode,
                 departmentName: rawDeptName,
                 joiningYear: targetYearInt,
+                email: userEmail,
                 ...data
               });
             }
@@ -460,18 +483,19 @@ const StaffAdvisorScreen = () => {
     // Resolve department code
     const resolvedDept = resolveDeptCode(deptParam || advisorDept || userData?.departmentId || userData?.department);
     const yearId = buildYearId(year) || `year_${year}`;
-    
+
     console.log('[StaffAdvisor] Subscribing to todos path:', { dept: resolvedDept, yearId });
 
-    // Subscribe to Tasks using the correct Firestore path: todos/{deptCode}/{yearId}
-    const tasksRef = collection(db, 'todos', resolvedDept, yearId);
+    // Subscribe to Tasks using the flat todos collection
+    const tasksQuery = query(
+      collection(db, 'todos'),
+      where('advisorId', '==', fId)
+    );
 
-    const unsubTasks = onSnapshot(tasksRef, (snap) => {
+    const unsubTasks = onSnapshot(tasksQuery, (snap) => {
       const tasksList = snap.docs.map(doc => ({
         id: doc.id,
-        ...doc.data(),
-        deptDoc: resolvedDept,
-        yearSubcol: yearId
+        ...doc.data()
       }));
       tasksList.sort((a, b) => {
         const tA = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
@@ -589,18 +613,29 @@ const StaffAdvisorScreen = () => {
         return;
       }
 
-      // Use the correct Firestore path: todos/{deptCode}/year_{year}
+      // Use the flat todos collection
       const resolvedDept = resolveDeptCode(advisorDept || userData?.departmentId || userData?.department);
-      const yearId = buildYearId(advisorJoiningYear) || `year_${advisorJoiningYear}`;
-      
-      await addDoc(collection(db, 'todos', resolvedDept, yearId), {
+      const yearStr = advisorJoiningYear?.toString();
+
+      console.log(`[StaffAdvisor] Task Creation Debug:`, {
+        title: newTaskTitle.trim(),
+        assignedRepId,
+        assignedDept: resolvedDept,
+        assignedYear: yearStr,
+        advisorId: auth.currentUser?.uid
+      });
+
+      await addDoc(collection(db, 'todos'), {
         title: newTaskTitle.trim(),
         subTasks: newSubTasks,
         status: 'pending',
         lockedByAdvisor: false,
         createdBy: auth.currentUser?.uid,
+        advisorId: auth.currentUser?.uid, // Filter for Faculty
+        assignedDept: resolvedDept, // Filter for Rep
+        assignedYear: yearStr, // Filter for Rep
+        assignedRepId: assignedRepId, // Filter for Rep
         completedBy: null,
-        assignedTo: assignedRepId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
@@ -642,8 +677,7 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      // Use the correct Firestore path with stored deptDoc and yearSubcol
-      const taskRef = doc(db, 'todos', editingTask.deptDoc, editingTask.yearSubcol, editingTask.id);
+      const taskRef = doc(db, 'todos', editingTask.id);
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
         subTasks: newSubTasks,
@@ -675,8 +709,7 @@ const StaffAdvisorScreen = () => {
           text: 'Delete',
           onPress: async () => {
             try {
-              // Use the correct Firestore path with stored deptDoc and yearSubcol
-              await deleteDoc(doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id));
+              await deleteDoc(doc(db, 'todos', task.id));
             } catch (error) {
               console.error('Error deleting task:', error);
               Alert.alert('Error', 'Failed to delete task');
@@ -690,8 +723,7 @@ const StaffAdvisorScreen = () => {
 
   const handleToggleTaskStatus = async (task) => {
     try {
-      // Use the correct Firestore path with stored deptDoc and yearSubcol
-      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const taskRef = doc(db, 'todos', task.id);
       const newStatus = task.status === 'completed' ? 'pending' : 'completed';
 
       // If marking as completed, also mark all subtasks as completed (optional but helpful)
@@ -715,8 +747,7 @@ const StaffAdvisorScreen = () => {
 
   const handleToggleSubTask = async (task, subTaskIndex) => {
     try {
-      // Use the correct Firestore path with stored deptDoc and yearSubcol
-      const taskRef = doc(db, 'todos', task.deptDoc, task.yearSubcol, task.id);
+      const taskRef = doc(db, 'todos', task.id);
       const updatedSubTasks = [...(task.subTasks || [])];
       updatedSubTasks[subTaskIndex] = {
         ...updatedSubTasks[subTaskIndex],

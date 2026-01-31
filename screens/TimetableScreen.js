@@ -1,7 +1,9 @@
 ﻿import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Picker } from '@react-native-picker/picker';
 import { useFocusEffect } from '@react-navigation/native';
 import { useNavigation } from 'expo-router';
+import { onAuthStateChanged } from 'firebase/auth';
 import { collection, collectionGroup, deleteDoc, doc, getDoc, getDocs, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -55,46 +57,46 @@ const getResponsiveFontSize = (size) => {
 
 // --- Year 1 Slots (Starts at 8:30) ---
 const YEAR1_WEEKDAY_SLOTS = [
-  { id: '08_30_09_30', label: '8:30�9:30', startTime: '8:30', endTime: '9:30' },
-  { id: '09_30_10_30', label: '9:30�10:30', startTime: '9:30', endTime: '10:30' },
-  { id: '10_30_11_30', label: '10:30�11:30', startTime: '10:30', endTime: '11:30' },
-  { id: '11_30_12_30', label: '11:30�12:30', startTime: '11:30', endTime: '12:30' }, // Lunch Y1
-  { id: '12_30_01_30', label: '12:30�1:30', startTime: '12:30', endTime: '1:30' },
-  { id: '01_30_02_30', label: '1:30�2:30', startTime: '1:30', endTime: '2:30' },
-  { id: '02_30_03_30', label: '2:30�3:30', startTime: '2:30', endTime: '3:30' },
-  { id: '03_30_04_30', label: '3:30�4:30', startTime: '3:30', endTime: '4:30' }
+  { id: '08_30_09_30', label: '8:30-9:30', startTime: '8:30', endTime: '9:30' },
+  { id: '09_30_10_30', label: '9:30-10:30', startTime: '9:30', endTime: '10:30' },
+  { id: '10_30_11_30', label: '10:30-11:30', startTime: '10:30', endTime: '11:30' },
+  { id: '11_30_12_30', label: '11:30-12:30', startTime: '11:30', endTime: '12:30' }, // Lunch Y1
+  { id: '12_30_01_30', label: '12:30-1:30', startTime: '12:30', endTime: '1:30' },
+  { id: '01_30_02_30', label: '1:30-2:30', startTime: '1:30', endTime: '2:30' },
+  { id: '02_30_03_30', label: '2:30-3:30', startTime: '2:30', endTime: '3:30' },
+  { id: '03_30_04_30', label: '3:30-4:30', startTime: '3:30', endTime: '4:30' }
 ];
 
 const YEAR1_FRIDAY_SLOTS = [
-  { id: '08_30_09_30', label: '8:30�9:30', startTime: '8:30', endTime: '9:30' },
-  { id: '09_30_10_25', label: '9:30�10:25', startTime: '9:30', endTime: '10:25' },
-  { id: '10_25_11_20', label: '10:25�11:20', startTime: '10:25', endTime: '11:20' },
-  { id: '11_20_12_15', label: '11:20�12:15', startTime: '11:20', endTime: '12:15' },
-  { id: '12_15_02_00', label: '12:15�2:00', startTime: '12:15', endTime: '2:00' }, // Lunch
-  { id: '02_00_02_50', label: '2:00�2:50', startTime: '2:00', endTime: '2:50' },
-  { id: '02_50_03_40', label: '2:50�3:40', startTime: '2:50', endTime: '3:40' },
-  { id: '03_40_04_30', label: '3:40�4:30', startTime: '3:40', endTime: '4:30' }
+  { id: '08_30_09_30', label: '8:30-9:30', startTime: '8:30', endTime: '9:30' },
+  { id: '09_30_10_25', label: '9:30-10:25', startTime: '9:30', endTime: '10:25' },
+  { id: '10_25_11_20', label: '10:25-11:20', startTime: '10:25', endTime: '11:20' },
+  { id: '11_20_12_15', label: '11:20-12:15', startTime: '11:20', endTime: '12:15' },
+  { id: '12_15_02_00', label: '12:15-2:00', startTime: '12:15', endTime: '2:00' }, // Lunch
+  { id: '02_00_02_50', label: '2:00-2:50', startTime: '2:00', endTime: '2:50' },
+  { id: '02_50_03_40', label: '2:50-3:40', startTime: '2:50', endTime: '3:40' },
+  { id: '03_40_04_30', label: '3:40-4:30', startTime: '3:40', endTime: '4:30' }
 ];
 
 // --- Year 2, 3, 4 Slots (Starts at 9:30) ---
 const YEAR24_WEEKDAY_SLOTS = [
-  { id: '09_30_10_30', label: '9:30�10:30', startTime: '9:30', endTime: '10:30' },
-  { id: '10_30_11_30', label: '10:30�11:30', startTime: '10:30', endTime: '11:30' },
-  { id: '11_30_12_30', label: '11:30�12:30', startTime: '11:30', endTime: '12:30' },
-  { id: '12_30_01_30', label: '12:30�1:30', startTime: '12:30', endTime: '1:30' }, // Lunch Y2-4
-  { id: '01_30_02_30', label: '1:30�2:30', startTime: '1:30', endTime: '2:30' },
-  { id: '02_30_03_30', label: '2:30�3:30', startTime: '2:30', endTime: '3:30' },
-  { id: '03_30_04_30', label: '3:30�4:30', startTime: '3:30', endTime: '4:30' }
+  { id: '09_30_10_30', label: '9:30-10:30', startTime: '9:30', endTime: '10:30' },
+  { id: '10_30_11_30', label: '10:30-11:30', startTime: '10:30', endTime: '11:30' },
+  { id: '11_30_12_30', label: '11:30-12:30', startTime: '11:30', endTime: '12:30' },
+  { id: '12_30_01_30', label: '12:30-1:30', startTime: '12:30', endTime: '1:30' }, // Lunch Y2-4
+  { id: '01_30_02_30', label: '1:30-2:30', startTime: '1:30', endTime: '2:30' },
+  { id: '02_30_03_30', label: '2:30-3:30', startTime: '2:30', endTime: '3:30' },
+  { id: '03_30_04_30', label: '3:30-4:30', startTime: '3:30', endTime: '4:30' }
 ];
 
 const YEAR24_FRIDAY_SLOTS = [
-  { id: '09_30_10_25', label: '9:30�10:25', startTime: '9:30', endTime: '10:25' },
-  { id: '10_25_11_20', label: '10:25�11:20', startTime: '10:25', endTime: '11:20' },
-  { id: '11_20_12_15', label: '11:20�12:15', startTime: '11:20', endTime: '12:15' },
-  { id: '12_15_02_00', label: '12:15�2:00', startTime: '12:15', endTime: '2:00' }, // Lunch
-  { id: '02_00_02_50', label: '2:00�2:50', startTime: '2:00', endTime: '2:50' },
-  { id: '02_50_03_40', label: '2:50�3:40', startTime: '2:50', endTime: '3:40' },
-  { id: '03_40_04_30', label: '3:40�4:30', startTime: '3:40', endTime: '4:30' }
+  { id: '09_30_10_25', label: '9:30-10:25', startTime: '9:30', endTime: '10:25' },
+  { id: '10_25_11_20', label: '10:25-11:20', startTime: '10:25', endTime: '11:20' },
+  { id: '11_20_12_15', label: '11:20-12:15', startTime: '11:20', endTime: '12:15' },
+  { id: '12_15_02_00', label: '12:15-2:00', startTime: '12:15', endTime: '2:00' }, // Lunch
+  { id: '02_00_02_50', label: '2:00-2:50', startTime: '2:00', endTime: '2:50' },
+  { id: '02_50_03_40', label: '2:50-3:40', startTime: '2:50', endTime: '3:40' },
+  { id: '03_40_04_30', label: '3:40-4:30', startTime: '3:40', endTime: '4:30' }
 ];
 
 const getTimeSlotsForDay = (day, year) => {
@@ -161,6 +163,7 @@ const TimetableScreen = () => {
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [statusOptions] = useState(['Faculty Arrived', 'Faculty Not Arrived']);
   const [todayDateStr, setTodayDateStr] = useState('');
+  const [localRepEntries, setLocalRepEntries] = useState({}); // Rep-only local entries
 
   useEffect(() => {
     const now = new Date();
@@ -171,13 +174,34 @@ const TimetableScreen = () => {
   }, []);
 
   useEffect(() => {
-    loadUserRoleAndTimetable();
+    // Robust Auth Listener
+    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        // User logged in, load data
+        loadUserRoleAndTimetable();
+      } else {
+        // User logged out, clear listeners
+        setLoading(false);
+        listenersRef.current.forEach(unsub => unsub());
+        listenersRef.current = [];
+      }
+    });
+
     return () => {
+      unsubscribeAuth();
       if (listenersRef.current) {
         listenersRef.current.forEach(unsub => unsub());
       }
     };
   }, []);
+
+  // Watch localRepEntries changes and merge with timetable
+  useEffect(() => {
+    if (userRole === 'cr' && Object.keys(localRepEntries).length > 0) {
+      // Merge local entries with existing timetable (global overrides local)
+      setTimetable(prev => ({ ...localRepEntries, ...prev }));
+    }
+  }, [localRepEntries, userRole]);
 
   useEffect(() => {
     console.log(`[Timetable] editClass changed to: "${editClass}", Type: ${typeof editClass}`);
@@ -241,6 +265,79 @@ const TimetableScreen = () => {
 
     return null; // Strict: Return null if no match found
   };
+
+  // ============================================
+  // AsyncStorage Helper Functions (DEPRECATED)
+  // ============================================
+  // NOTE: These functions are no longer used. Rep entries are now stored in Firestore.
+  // Keeping them for backward compatibility and potential cleanup migration.
+  // TODO: Remove after confirming no AsyncStorage data needs to be migrated
+  // ============================================
+
+  const getLocalStorageKey = (uid) => `rep_local_timetable_${uid}`;
+
+  const loadLocalRepEntries = async () => {
+    try {
+      const uid = auth.currentUser?.uid;
+      if (!uid || userRole !== 'cr') return;
+
+      const key = getLocalStorageKey(uid);
+      const storedData = await AsyncStorage.getItem(key);
+
+      if (storedData) {
+        const entries = JSON.parse(storedData);
+        setLocalRepEntries(entries);
+        console.log('[Timetable] Loaded local Rep entries:', Object.keys(entries).length);
+      } else {
+        setLocalRepEntries({});
+      }
+    } catch (error) {
+      console.error('[Timetable] Error loading local Rep entries:', error);
+      setLocalRepEntries({});
+    }
+  };
+
+  const saveLocalRepEntry = async (slotKey, entryData) => {
+    try {
+      const uid = auth.currentUser?.uid;
+      if (!uid) throw new Error('User not authenticated');
+
+      const key = getLocalStorageKey(uid);
+      const storedData = await AsyncStorage.getItem(key);
+      const entries = storedData ? JSON.parse(storedData) : {};
+
+      // Mark as local entry
+      entries[slotKey] = { ...entryData, isLocal: true };
+
+      await AsyncStorage.setItem(key, JSON.stringify(entries));
+      setLocalRepEntries(entries);
+      console.log('[Timetable] Saved local Rep entry:', slotKey);
+    } catch (error) {
+      console.error('[Timetable] Error saving local Rep entry:', error);
+      throw error;
+    }
+  };
+
+  const deleteLocalRepEntry = async (slotKey) => {
+    try {
+      const uid = auth.currentUser?.uid;
+      if (!uid) throw new Error('User not authenticated');
+
+      const key = getLocalStorageKey(uid);
+      const storedData = await AsyncStorage.getItem(key);
+      const entries = storedData ? JSON.parse(storedData) : {};
+
+      delete entries[slotKey];
+
+      await AsyncStorage.setItem(key, JSON.stringify(entries));
+      setLocalRepEntries(entries);
+      console.log('[Timetable] Deleted local Rep entry:', slotKey);
+    } catch (error) {
+      console.error('[Timetable] Error deleting local Rep entry:', error);
+      throw error;
+    }
+  };
+
 
   const loadUserRoleAndTimetable = async () => {
     try {
@@ -435,14 +532,16 @@ const TimetableScreen = () => {
         const slotsGroupRef = collectionGroup(db, 'slots');
 
         // Final combined results map
-        const resultsRef = { own: {}, placeholders: {} };
+        const resultsRef = { own: {} };
 
         const updateState = () => {
-          setTimetable({ ...resultsRef.placeholders, ...resultsRef.own });
+          setTimetable({ ...resultsRef.own });
         };
 
         // LISTENER 1: Authoritative - Everything I created (any college/dept)
         // Works even if collegeId/role is missing in old data
+        // NOTE: Rep placeholders are NOT shown in Faculty timetable view
+        // but they ARE available in Class Status screen
         const ownQuery = query(slotsGroupRef, where('facultyId', '==', uid));
         const unsubOwn = onSnapshot(ownQuery, (snapshot) => {
           const combined = {};
@@ -463,37 +562,10 @@ const TimetableScreen = () => {
           updateState();
         });
 
-        // LISTENER 2: Placeholders - Everything in my college created by Reps
-        let unsubPlaceholders = () => { };
-        if (collegeId) {
-          const placeholderQuery = query(slotsGroupRef, where('collegeId', '==', collegeId));
-          unsubPlaceholders = onSnapshot(placeholderQuery, (snapshot) => {
-            const combined = {};
-            snapshot.docs.forEach(doc => {
-              const data = doc.data();
-              // Only pull in Rep placeholders here
-              if (data.createdByRole === 'rep') {
-                const slotId = doc.id;
-                const pathParts = doc.ref.path.split('/');
-                const d = data.day || pathParts[3];
-                combined[`${d}-${slotId}`] = {
-                  ...data,
-                  day: d,
-                  slotId,
-                  year: data.year || pathParts[2],
-                  department: data.department || pathParts[1]
-                };
-              }
-            });
-            resultsRef.placeholders = combined;
-            updateState();
-          });
-        }
-
-        listenersRef.current.push(unsubOwn, unsubPlaceholders);
+        listenersRef.current.push(unsubOwn);
       } else {
-        // --- REPRESENTATIVE VIEW: DUAL STREAM ---
-        const streams = { global: {}, private: {} };
+        // --- REPRESENTATIVE VIEW: LOCAL + GLOBAL ---
+        const streams = { global: {}, local: {} };
 
         console.log(`[Timetable] ?? CR TIMETABLE QUERY SETUP`);
         console.log(`[Timetable] Department: "${department}"`);
@@ -503,10 +575,10 @@ const TimetableScreen = () => {
         console.log(`[Timetable] ========================================`);
 
         const updateRepState = () => {
-          // Merge: Global (Faculty) always overrides Private (Rep)
-          const merged = { ...streams.private, ...streams.global };
-          console.log(`[Timetable] ?? CR State Updated - Total Slots: ${Object.keys(merged).length}`);
-          console.log(`[Timetable] Global Slots: ${Object.keys(streams.global).length}, Private Slots: ${Object.keys(streams.private).length}`);
+          // Merge: Global (Faculty) always overrides Local (Rep)
+          const merged = { ...streams.local, ...streams.global };
+          console.log(`[Timetable] 📊 CR State Updated - Total Slots: ${Object.keys(merged).length}`);
+          console.log(`[Timetable] Global Slots: ${Object.keys(streams.global).length}, Local Slots: ${Object.keys(streams.local).length}`);
           setTimetable(merged);
         };
 
@@ -536,21 +608,8 @@ const TimetableScreen = () => {
           });
         });
 
-        // STREAM 2: Private Representative Data (Listen to personal placeholders)
-        const privateRef = collection(db, 'users', uid, 'repPlaceholders');
-        const unsubPrivate = onSnapshot(privateRef, (snapshot) => {
-          streams.private = {}; // Reset private to handle deletions correctly
-          snapshot.docs.forEach(doc => {
-            const data = doc.data();
-            const slotKey = doc.id; // Format in DB: 'Monday-08_30_09_30'
-            streams.private[slotKey] = {
-              ...data,
-              isPrivate: true // Marker for UI
-            };
-          });
-          updateRepState();
-        });
-        listenersRef.current.push(unsubPrivate);
+        // Note: Rep entries now come from Firestore (same listener as above)
+        // No need for separate AsyncStorage loading
       }
     } catch (error) {
       console.error('? Error setting up timetable listeners:', error);
@@ -600,15 +659,15 @@ const TimetableScreen = () => {
     const key = `${day}-${slotId}`;
     const entry = timetable[key];
 
-    // REP LOGIC: If Rep clicks empty slot -> Add. If Rep clicks THEIR slot -> Edit.
+    // REP LOGIC: If Rep clicks empty slot -> Add. If Rep clicks THEIR OWN placeholder -> Edit.
     if (userRole === 'cr') {
-      if (entry && entry.createdByRole === 'rep') {
-        // Edit Mode
+      if (entry && (entry.isRepPlaceholder || entry.createdByRole === 'rep')) {
+        // Edit Mode - Rep's own placeholder entry
         handleEditSlot({ day, timeSlot, key });
         return;
       }
       if (entry && entry.createdByRole === 'faculty') {
-        // View Details / Mark Status (Existing Modal)
+        // View Details / Mark Status (Faculty entry - read-only for Rep)
         setSelectedSlot({ day, timeSlot, entry, key });
         setShowStatusModal(true);
         return;
@@ -704,35 +763,7 @@ const TimetableScreen = () => {
         return;
       }
 
-      // Ensure parent department document exists (MANDATORY for list visibility)
-      const deptDocRef = doc(db, 'timetable', targetDept);
-      await setDoc(deptDocRef, { name: targetDept, lastUpdated: new Date().toISOString() }, { merge: true });
-
-      // MANDATORY Path: timetable/{dept}/{year}/{day}/slots/{slotId}
-      const docRef = doc(db, 'timetable', targetDept, year, day, 'slots', slotId);
-
-      const existingDoc = await getDoc(docRef);
-      const existingData = existingDoc.exists() ? existingDoc.data() : null;
-
-      // --- PERMISSION & CONFLICT CHECK ---
-      if (existingData) {
-        if (userRole === 'cr' && existingData.createdByRole === 'faculty') {
-          setLoading(false);
-          Alert.alert('Access Denied', 'Year Representatives cannot modify faculty-added entries.');
-          return;
-        }
-
-        // Faculty can overwrite any slot; conflict alerts are removed per requirement.
-      }
-
       // --- PREPARE DATA ---
-      let secondaryEntries = existingData?.secondaryEntries || [];
-
-      // If user is Faculty and editing a slot that has a PRIMARY Rep entry, 
-      // do we overwrite? Or become primary? 
-      // Current logic: Faculty becomes Primary.
-
-      // Calculate Arrival Status / Class Status from Toggle State
       let arrivalStatus = null;
       let computedClassStatus = null;
       let statusDate = null;
@@ -753,60 +784,81 @@ const TimetableScreen = () => {
         }
       }
 
+      // --- PREPARE SLOT DATA ---
       const slotData = {
         id: slotId,
         subjectName: editSubject.trim(),
         department: targetDept,
         year: year,
-        facultyId: userRole === 'faculty' ? auth.currentUser.uid : (existingData?.facultyId || 'REP_ENTRY'),
-        facultyName: userRole === 'faculty' ? (facultyName || 'Faculty') : (existingData?.facultyName || 'Representative'),
-        createdByRole: userRole === 'cr' ? 'rep' : 'faculty',
-        updatedAt: new Date().toISOString(),
-
-        // STATUS FIELDS (Controlled by Rep Toggle in Edit Modal)
-        ...(editStatus !== undefined ? {
-          facultyArrivalStatus: arrivalStatus,
-          classStatus: computedClassStatus,
-          statusDate: statusDate,
-          statusMarkedBy: statusMarkedBy,
-          statusMarkedAt: statusMarkedAt
-        } : {
-          // Keep existing status if not explicitly changing it
-          facultyArrivalStatus: existingData?.facultyArrivalStatus || null,
-          classStatus: existingData?.classStatus || null,
-          statusDate: existingData?.statusDate || null,
-          statusMarkedBy: existingData?.statusMarkedBy || null,
-          statusMarkedAt: existingData?.statusMarkedAt || null
-        }),
-
-        // --- CORE GRID FIELDS ---
-        timeSlot: selectedSlot.timeSlot.label,
-        isPrimary: true,
         day: day,
         slotId: slotId,
+        timeSlot: selectedSlot.timeSlot.label,
         startTime: selectedSlot.timeSlot.startTime,
         endTime: selectedSlot.timeSlot.endTime,
-        createdAt: existingData?.createdAt || new Date().toISOString(),
-        lastUpdatedAt: new Date().toISOString(),
-        collegeId: userCollegeId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        facultyArrivalStatus: arrivalStatus,
+        classStatus: computedClassStatus,
+        statusDate: statusDate,
+        statusMarkedBy: statusMarkedBy,
+        statusMarkedAt: statusMarkedAt,
       };
 
-      // CRITICAL: Save to GLOBAL path for EVERYONE to see
-      // Path: timetable/{dept}/{year}/{day}/slots/{slotId}
-      await setDoc(docRef, slotData);
+      // === SAVE TO FIRESTORE (Both Faculty and Rep) ===
+      // Ensure parent department document exists (MANDATORY for list visibility)
+      const deptDocRef = doc(db, 'timetable', targetDept);
+      await setDoc(deptDocRef, { name: targetDept, lastUpdated: new Date().toISOString() }, { merge: true });
 
-      if (userRole === 'cr') {
-        // Also keep a copy in personal storage for the Rep's private view logic if needed
-        const personalDocRef = doc(db, 'users', auth.currentUser.uid, 'repPlaceholders', `${day}-${slotId}`);
-        await setDoc(personalDocRef, slotData);
+      // MANDATORY Path: timetable/{dept}/{year}/{day}/slots/{slotId}
+      const docRef = doc(db, 'timetable', targetDept, year, day, 'slots', slotId);
+
+      const existingDoc = await getDoc(docRef);
+      const existingData = existingDoc.exists() ? existingDoc.data() : null;
+
+      // --- CONFLICT CHECK (Faculty Only) ---
+      if (userRole === 'faculty' && existingData) {
+        // Condition: Entry exists, created by a faculty, and NOT by the current user
+        if (existingData.createdByRole === 'faculty' && existingData.facultyId !== auth.currentUser.uid) {
+          setLoading(false);
+          Alert.alert(
+            'Slot Conflict',
+            `This slot is already assigned to ${existingData.facultyName || 'another faculty'} for ${existingData.subjectName || 'a subject'}.`
+          );
+          return; // Stop execution, validation failed
+        }
       }
+
+      // Build the slot data based on role
+      const firestoreSlotData = {
+        ...slotData,
+        createdByRole: userRole === 'cr' ? 'rep' : 'faculty',
+        isPrimary: userRole === 'faculty', // Only Faculty entries are marked as primary
+        collegeId: userCollegeId,
+        createdAt: existingData?.createdAt || new Date().toISOString(),
+        lastUpdatedAt: new Date().toISOString(),
+        // Faculty-specific fields (only add if Faculty)
+        ...(userRole === 'faculty' && {
+          facultyId: auth.currentUser.uid,
+          facultyName: facultyName || 'Faculty',
+        }),
+        // Rep-specific marker
+        ...(userRole === 'cr' && {
+          isRepPlaceholder: true,
+          createdByRepId: auth.currentUser.uid,
+        }),
+      };
+
+      // Save to GLOBAL path for EVERYONE to see
+      await setDoc(docRef, firestoreSlotData);
 
       setShowEditModal(false);
       setLoading(false);
-      Alert.alert('Success', userRole === 'cr' ? 'Personal placeholder added.' : 'Timetable updated successfully.');
+      Alert.alert('Success', userRole === 'cr' ? 'Class added.' : 'Timetable updated successfully.');
 
       // Sync local state temporarily if needed, though onSnapshot will catch it
-      scheduleNotifications({ ...timetable, [selectedSlot.key]: slotData });
+      if (userRole === 'faculty') {
+        scheduleNotifications({ ...timetable, [selectedSlot.key]: firestoreSlotData });
+      }
     } catch (error) {
       console.error('? Error saving slot:', error);
       Alert.alert('Error', 'Failed to save timetable slot.');
@@ -833,36 +885,47 @@ const TimetableScreen = () => {
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
+          style: 'destructive',
           onPress: async () => {
             try {
               setLoading(true);
               const { day, timeSlot } = selectedSlot;
               const slotId = timeSlot.id;
-              const year = normalizeYearName(entry?.year);
 
-              if (!year) throw new Error('Year context lost');
+              // Robust Resolution
+              let year = entry?.year;
+              if (!year) year = userRole === 'cr' ? userClass : editClass;
 
-              if (userRole === 'cr') {
-                // Delete from personal path
-                const personalDocRef = doc(db, 'users', auth.currentUser.uid, 'repPlaceholders', `${day}-${slotId}`);
-                await deleteDoc(personalDocRef);
-              } else {
-                // MANDATORY Path: timetable/{dept}/{year}/{day}/slots/{slotId}
-                const targetDept = entry?.department || userDepartment;
-                const docRef = doc(db, 'timetable', targetDept, year, day, 'slots', slotId);
-                await deleteDoc(docRef);
+              const targetDept = entry?.department || userDepartment;
+
+              console.log(`[Delete] Attempting to delete: ${targetDept} / ${year} / ${day} / ${slotId}`);
+
+              if (!year || !targetDept) {
+                throw new Error(`Context missing (Year: ${year}, Dept: ${targetDept})`);
               }
+
+              // Both Faculty and Rep delete from Firestore
+              // MANDATORY Path: timetable/{dept}/{year}/{day}/slots/{slotId}
+              const docRef = doc(db, 'timetable', targetDept, year, day, 'slots', slotId);
+              await deleteDoc(docRef);
+
+              // Manual State Update for Instant Feedback
+              setTimetable(prev => {
+                const updated = { ...prev };
+                const key = `${day}-${slotId}`;
+                delete updated[key];
+                return updated;
+              });
 
               setShowEditModal(false);
               setLoading(false);
               Alert.alert('Success', 'Entry removed.');
             } catch (error) {
-              console.error('? Error deleting slot:', error);
-              Alert.alert('Error', 'Failed to delete slot.');
+              console.error('❌ Error deleting slot:', error);
+              Alert.alert('Error', 'Failed to delete slot. Check console for details.');
               setLoading(false);
             }
           },
-          style: 'destructive',
         },
       ]
     );
@@ -966,6 +1029,7 @@ const TimetableScreen = () => {
                 classData && styles.dataCellFilled,
                 classData?.isPrimary && styles.dataCellPrimary,
                 userRole === 'faculty' && classData && styles.facultyOwnCell,
+                classData?.isRepPlaceholder && styles.localRepEntryCell,
                 isLunch && styles.lunchBreakCell
               ]}
               onPress={() => !isLunch && handleSlotPress(day, slot)}
@@ -986,29 +1050,15 @@ const TimetableScreen = () => {
                           {classData.subjectName}
                         </Text>
                       )}
-                      {classData?.classStatus && (
-                        <View style={[
-                          styles.statusBadge,
-                          {
-                            backgroundColor: (classData.classStatus === 'BUSY' || classData.classStatus === 'Faculty Arrived') ? '#10B981' :
-                              (classData.classStatus === 'FREE' || classData.classStatus === 'Faculty Not Arrived') ? '#EF4444' :
-                                (classData.classStatus === 'LATE' || classData.classStatus === 'Late') ? '#F1C40F' : '#8B5CF6'
-                          }
-                        ]}>
-                          <Text style={styles.statusBadgeText}>
-                            {classData.classStatus === 'BUSY' ? 'ARRIVED' :
-                              classData.classStatus === 'FREE' ? 'NOT ARRIVED' :
-                                classData.classStatus}
-                          </Text>
-                        </View>
-                      )}
                     </>
                   ) : (
                     <>
                       {classData?.subjectName && (
-                        <Text style={styles.cellSubjectDisplayRep} numberOfLines={2}>
-                          {classData.subjectName}
-                        </Text>
+                        <>
+                          <Text style={styles.cellSubjectDisplayRep} numberOfLines={2}>
+                            {classData.subjectName}
+                          </Text>
+                        </>
                       )}
                       {classData?.facultyName && (
                         <Text style={styles.cellFaculty} numberOfLines={2}>
@@ -1025,8 +1075,8 @@ const TimetableScreen = () => {
                           }
                         ]}>
                           <Text style={styles.statusBadgeText}>
-                            {classData.classStatus === 'BUSY' ? 'ARRIVED' :
-                              classData.classStatus === 'FREE' ? 'NOT ARRIVED' :
+                            {classData.classStatus === 'BUSY' ? 'BUSY' :
+                              classData.classStatus === 'FREE' ? 'FREE' :
                                 classData.classStatus}
                           </Text>
                         </View>
@@ -1072,9 +1122,7 @@ const TimetableScreen = () => {
           {/* FIXED DAY COLUMN */}
           <View style={{ width: DAY_COLUMN_WIDTH, borderRightWidth: 1, borderRightColor: '#E2E8F0', backgroundColor: '#F8FAFC' }}>
             {/* MON-THU SECTION */}
-            <View style={[styles.sectionHeader, { width: DAY_COLUMN_WIDTH, height: 38 }]}>
-              <Text style={[styles.sectionHeaderText, { opacity: 0 }]}>FIX</Text>
-            </View>
+            {/* Time Header for Mon-Thu */}
             <View style={[styles.timeRowHeader, { width: DAY_COLUMN_WIDTH, height: 44, borderRightWidth: 0 }]}>
               <View style={[styles.cornerCellBlank, { width: DAY_COLUMN_WIDTH, height: '100%' }]} />
             </View>
@@ -1084,10 +1132,7 @@ const TimetableScreen = () => {
               </View>
             ))}
 
-            {/* FRIDAY SECTION */}
-            <View style={[styles.sectionHeader, { width: DAY_COLUMN_WIDTH, height: 38 }]}>
-              <Text style={[styles.sectionHeaderText, { opacity: 0 }]}>FIX</Text>
-            </View>
+            {/* Time Header for Fri */}
             <View style={[styles.timeRowHeader, { width: DAY_COLUMN_WIDTH, height: 44, borderRightWidth: 0 }]}>
               <View style={[styles.cornerCellBlank, { width: DAY_COLUMN_WIDTH, height: '100%' }]} />
             </View>
@@ -1099,10 +1144,7 @@ const TimetableScreen = () => {
           {/* SCROLLABLE SLOTS */}
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             <View>
-              {/* MON-THU Section Header */}
-              <View style={[styles.sectionHeader, { height: 38 }]}>
-                <Text style={styles.sectionHeaderText}>MONDAY � THURSDAY</Text>
-              </View>
+              {/* MON-THU Time Header */}
               <View style={[styles.timeRowHeader, { height: 44 }]}>
                 {weekdaySlots.map(slot => (
                   <View key={slot.id} style={[styles.timeHeaderCell, { width: SLOT_WIDTH }]}>
@@ -1112,10 +1154,7 @@ const TimetableScreen = () => {
               </View>
               {mondayToThursday.map(day => renderDayRow(day, weekdaySlots, viewerYear, false))}
 
-              {/* FRIDAY Section Header */}
-              <View style={[styles.sectionHeader, { height: 38 }]}>
-                <Text style={styles.sectionHeaderText}>FRIDAY</Text>
-              </View>
+              {/* FRIDAY Time Header */}
               <View style={[styles.timeRowHeader, { height: 44 }]}>
                 {fridaySlots.map(slot => (
                   <View key={slot.id} style={[styles.timeHeaderCell, { width: SLOT_WIDTH }]}>
@@ -1158,14 +1197,14 @@ const TimetableScreen = () => {
             {renderTimetableGrid()}
           </View>
 
-          <View style={styles.infoBox}>
-            <Ionicons name="information-circle" size={24} color="#3B82F6" />
-            <Text style={styles.infoText}>
-              {userRole === 'faculty'
-                ? 'Authorized Access. You can add or modify subjects in any slot (Faculty or Rep).'
-                : 'Showing your locked department schedule. You can add to empty slots or edit Representative entries.'}
-            </Text>
-          </View>
+          {/* Rep Info Bar */}
+          {userRole === 'cr' && (
+            <View style={styles.repInfoBar}>
+              <Text style={styles.repInfoText}>
+                Add entries only in empty slots. Faculty updates replace them. Mark class status here.
+              </Text>
+            </View>
+          )}
         </>
       )}
 
@@ -1845,6 +1884,21 @@ const styles = StyleSheet.create({
   },
   statusOptionTextSelected: {
     color: '#2563EB',
+  },
+  repInfoBar: {
+    backgroundColor: '#EFF6FF',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderTopWidth: 1,
+    borderTopColor: '#DBEAFE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  repInfoText: {
+    fontSize: 12,
+    color: '#1E40AF',
+    textAlign: 'center',
+    fontWeight: '600',
   },
 });
 

@@ -64,6 +64,14 @@ const menuItems = [
     description: 'Assign tasks to students',
     screen: 'FacultyTaskAssignment',
   },
+  {
+    id: '8',
+    title: 'Announcements',
+    icon: 'megaphone',
+    color: '#b56a2b', // muted orange
+    description: 'Send to Class Reps',
+    screen: 'Announcements',
+  },
 ];
 
 const FacultyDashboard = () => {

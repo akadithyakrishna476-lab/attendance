@@ -1,8 +1,21 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { addDoc, arrayUnion, collection, doc, getDoc, onSnapshot, orderBy, query, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
-import React, { useEffect, useMemo, useState } from 'react';
+import {
+  addDoc,
+  arrayUnion,
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch
+} from 'firebase/firestore';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -17,7 +30,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { fetchUserRole } from '../utils/authHelpers';
-import { getYearDisplayLabel } from '../constants/academicYear';
 
 const normalizeRole = (value) => (value || '').toString().toLowerCase();
 
@@ -42,10 +54,10 @@ const formatDateTime = (timestamp) => {
 
 const YEARS = [
   { id: 'all', label: 'All Years' },
-  { id: 'year1', label: getYearDisplayLabel(1) },
-  { id: 'year2', label: getYearDisplayLabel(2) },
-  { id: 'year3', label: getYearDisplayLabel(3) },
-  { id: 'year4', label: getYearDisplayLabel(4) },
+  { id: 'year_1', label: 'Year 1' },
+  { id: 'year_2', label: 'Year 2' },
+  { id: 'year_3', label: 'Year 3' },
+  { id: 'year_4', label: 'Year 4' },
 ];
 
 const SendAnnouncementScreen = () => {
@@ -95,7 +107,12 @@ const SendAnnouncementScreen = () => {
           const storedCRData = await AsyncStorage.getItem('crData');
           if (storedCRData) {
             const data = JSON.parse(storedCRData);
-            setCrYear(data.year);
+            // Support both year_1 and year1 formats
+            let y = data.year || data.crYear || data.yearId;
+            if (y && !y.includes('_') && y.startsWith('year')) {
+              y = y.replace('year', 'year_');
+            }
+            setCrYear(y);
           }
         }
       } catch (error) {
@@ -109,14 +126,40 @@ const SendAnnouncementScreen = () => {
   }, []);
 
   useEffect(() => {
-    const announcementsQuery = query(collection(db, 'announcements'), orderBy('createdAt', 'desc'));
+    if (loading || !userRole) return;
+
+    const role = normalizeRole(userRole);
+    let announcementsQuery;
+
+    if (role === 'faculty') {
+      const uid = auth.currentUser?.uid;
+      if (!uid) {
+        setLoading(false);
+        return;
+      }
+      // RULE: Faculty can only see announcements they personally sent
+      announcementsQuery = query(
+        collection(db, 'announcements'),
+        where('facultyUid', '==', uid),
+        orderBy('createdAt', 'desc')
+      );
+    } else if (role === 'class_representative' || role === 'representative' || role === 'cr') {
+      // RULE: CR can see all for now, but memory filtered by year
+      announcementsQuery = query(collection(db, 'announcements'), orderBy('createdAt', 'desc'));
+    } else {
+      setLoading(false);
+      return;
+    }
+
     const unsubscribe = onSnapshot(announcementsQuery, (snapshot) => {
       const items = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
       setAnnouncements(items);
+    }, (error) => {
+      console.error('Announcements snapshot error:', error);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [userRole, loading]);
 
   const visibleAnnouncements = useMemo(() => {
     const role = normalizeRole(userRole);
@@ -125,6 +168,8 @@ const SendAnnouncementScreen = () => {
       const roleNormalized = role;
       if (roleNormalized === 'faculty') {
         if (item.facultyDeleted) return false;
+        // Strict Isolation: Faculty only see their own messages in history
+        if (item.facultyUid !== auth.currentUser?.uid) return false;
       } else if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
         if (item.deletedByUids && Array.isArray(item.deletedByUids) && item.deletedByUids.includes(auth.currentUser?.uid)) {
           return false;
@@ -138,7 +183,9 @@ const SendAnnouncementScreen = () => {
 
         // Year filtering
         if (!item.targetYear || item.targetYear === 'all') return true;
-        return item.targetYear === crYear;
+
+        const normalizeYear = (y) => String(y || '').replace('_', '').toLowerCase();
+        return normalizeYear(item.targetYear) === normalizeYear(crYear);
       }
       return false;
     });
@@ -182,6 +229,7 @@ const SendAnnouncementScreen = () => {
         body: payload.message.slice(0, 140),
         recipient: 'all',
         recipientRole: 'rep',
+        facultyUid: user.uid, // Added for strict privacy filtering
         type: 'announcement',
         announcementId: announcementRef.id,
         read: false,
