@@ -1,6 +1,6 @@
 import { useRouter, useSegments } from 'expo-router';
 import { onAuthStateChanged } from 'firebase/auth';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { auth } from '../firebase/firebaseConfig';
 import { fetchUserRole } from '../utils/authHelpers';
@@ -19,13 +19,11 @@ export default function Index() {
 
           if (role === 'faculty') {
             router.replace('/faculty-dashboard');
-          } else if (role === 'class_representative') {
+          } else if (['cr', 'rep', 'class_representative', 'representative', 'class representative'].includes(role)) {
             router.replace('/cr-dashboard');
-          } else if (role === 'representative') { // Handle potential legacy role name
-            router.replace('/rep-dashboard');
           } else {
             // Fallback for unknown roles or new users
-            console.log('Unknown role, redirecting to role select');
+            console.log('Unknown role, redirecting to role select:', role);
             router.replace('/role-select');
           }
         } else {

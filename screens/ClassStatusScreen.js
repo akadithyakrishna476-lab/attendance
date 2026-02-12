@@ -76,6 +76,33 @@ const normalizeYearName = (year) => {
     return 'Year 1';
 };
 
+/**
+ * Robustly converts a time string (e.g., "9:30", "10:30", "1:30") into total minutes from midnight.
+ * Handles both 12h and 24h formats reasonably for sorting.
+ */
+const parseTimeToMinutes = (timeStr) => {
+    if (!timeStr) return 0;
+    try {
+        const cleanStr = timeStr.toString().trim().toUpperCase();
+        const [time, modifier] = cleanStr.split(/\s+/);
+        let [hours, minutes] = time.split(':').map(Number);
+
+        if (isNaN(hours)) return 0;
+        if (isNaN(minutes)) minutes = 0;
+
+        // Simple 12h handling if AM/PM is explicitly present
+        if (modifier === 'PM' && hours < 12) hours += 12;
+        if (modifier === 'AM' && hours === 12) hours = 0;
+
+        // Heuristic: If hours are small (1-7) and no modifier, assume PM (e.g. 1:30 -> 13:30)
+        if (!modifier && hours >= 1 && hours <= 7) hours += 12;
+
+        return (hours * 60) + minutes;
+    } catch (e) {
+        return 0;
+    }
+};
+
 const ClassStatusScreen = () => {
     const router = useRouter();
     const [loading, setLoading] = useState(true);
@@ -84,8 +111,11 @@ const ClassStatusScreen = () => {
     const [userYear, setUserYear] = useState(null);
     const [selectedYear, setSelectedYear] = useState('Year 1');
     const [timetableSlots, setTimetableSlots] = useState([]);
-    // Removed statusEntries state as it's no longer separate
     const [todayDate, setTodayDate] = useState('');
+    const [currentTimeMinutes, setCurrentTimeMinutes] = useState(() => {
+        const now = new Date();
+        return (now.getHours() * 60) + now.getMinutes();
+    });
 
     useEffect(() => {
         const now = new Date();
@@ -94,6 +124,14 @@ const ClassStatusScreen = () => {
         const day = String(now.getDate()).padStart(2, '0');
         setTodayDate(`${year}-${month}-${day}`);
         initializeUser();
+
+        // Update current time every 30 seconds to trigger re-filtering/UI refreshes
+        const timer = setInterval(() => {
+            const d = new Date();
+            setCurrentTimeMinutes((d.getHours() * 60) + d.getMinutes());
+        }, 30000);
+
+        return () => clearInterval(timer);
     }, []);
 
     const initializeUser = async () => {
@@ -104,7 +142,6 @@ const ClassStatusScreen = () => {
                 return;
             }
 
-            // Fetch user data to determine role and department
             const userDoc = await getDoc(doc(db, 'users', user.uid));
             if (!userDoc.exists()) {
                 setLoading(false);
@@ -117,14 +154,9 @@ const ClassStatusScreen = () => {
             setUserRole(role);
 
             if (role === 'REP') {
-                // Correctly search for Rep assignment in classrepresentative/{year}/{department}
-                // NEW LOGIC: Cannot list subcollections. Must guess Department ID.
                 const years = ['year_1', 'year_2', 'year_3', 'year_4'];
-
-                // Potential Department Codes to check
                 const deptCodes = new Set();
                 if (userData.departmentId) deptCodes.add(userData.departmentId);
-                // Extract from user email if needed, or defaults
                 ['IT', 'CSE', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AI', 'DS', 'AIML'].forEach(d => deptCodes.add(d));
 
                 let foundAssignment = false;
@@ -135,9 +167,7 @@ const ClassStatusScreen = () => {
                 for (const yearPath of years) {
                     for (const code of deptCodes) {
                         try {
-                            // path: classrepresentative/{year}/department_{code}
                             const subColName = `department_${code}`;
-                            // We use a query to check for the user in this specific department subcol
                             const q = query(
                                 collection(db, 'classrepresentative', yearPath, subColName),
                                 where('email', '==', user.email)
@@ -146,18 +176,14 @@ const ClassStatusScreen = () => {
 
                             if (!snap.empty) {
                                 const crData = snap.docs[0].data();
-                                // Found Assignment!
                                 const yearNum = parseInt(yearPath.replace('year_', ''), 10);
                                 finalYear = `Year ${yearNum}`;
-
                                 deptName = crData.departmentName || code;
                                 deptId = code;
                                 foundAssignment = true;
                                 break;
                             }
-                        } catch (err) {
-                            // console.warn('Error checking:', yearPath, code);
-                        }
+                        } catch (err) { }
                     }
                     if (foundAssignment) break;
                 }
@@ -165,13 +191,10 @@ const ClassStatusScreen = () => {
                 if (foundAssignment) {
                     const dept = getDepartmentCode(deptName, deptId);
                     const normYear = normalizeYearName(finalYear);
-                    console.log(`[ClassStatus] Found Rep Assignment: Dept=${dept}, Year=${normYear}`);
                     setUserDept(dept);
                     setUserYear(normYear);
                     setSelectedYear(normYear);
                 } else {
-                    // Fallback to User Data if not found in CR tree (Legacy/Error case)
-                    console.warn('[ClassStatus] Rep assignment not found in structure, using user profile.');
                     const dept = getDepartmentCode(userData.departmentName || userData.department, userData.departmentId);
                     const normYear = normalizeYearName(userData.year);
                     setUserDept(dept);
@@ -197,21 +220,16 @@ const ClassStatusScreen = () => {
     useFocusEffect(
         useCallback(() => {
             let cleanup;
-
             if (todayDate && (userRole === 'REP' ? (userDept && selectedYear) : true)) {
-                // Return a wrapper that calls the internal async cleanup
                 const startFetch = async () => {
                     cleanup = await fetchTimetableAndStatuses();
                 };
                 startFetch();
             }
-
             return () => {
-                if (cleanup && typeof cleanup === 'function') {
-                    cleanup();
-                }
+                if (cleanup && typeof cleanup === 'function') cleanup();
             };
-        }, [userRole, userDept, selectedYear, todayDate])
+        }, [userRole, userDept, selectedYear, todayDate, currentTimeMinutes])
     );
 
     const fetchTimetableAndStatuses = async () => {
@@ -226,42 +244,45 @@ const ClassStatusScreen = () => {
                 return;
             }
 
-            // Both Roles (REP & FACULTY) must see the same source of truth
-            // Based on Department and Selected Year
-            console.log(`[DEBUG] Role: ${userRole}, Dept: ${userDept}, Year: ${selectedYear}, Date: ${todayDate}`);
-
             if (!userDept || !selectedYear) {
-                console.warn('[DEBUG] Missing dept or year, skipping fetch');
                 setLoading(false);
                 return;
             }
 
-            let unsubSlots = () => { };
-
-            // 1. Listen to recurring slots (Shared)
-            // Path: timetable/{dept}/{year}/{day}/slots
-            // This collection IS the source of truth for both SCHEDULE and STATUS
-            const slotsPath = `timetable/${userDept}/${selectedYear}/${dayName}/slots`;
-            console.log(`[DEBUG] Listening to slots at: ${slotsPath}`);
             const slotsRef = collection(db, 'timetable', userDept, selectedYear, dayName, 'slots');
-
-            unsubSlots = onSnapshot(slotsRef, (snapshot) => {
-                console.log(`[DEBUG] Received ${snapshot.size} slots`);
-                const slots = snapshot.docs.map(d => ({
+            const unsubSlots = onSnapshot(slotsRef, (snapshot) => {
+                let slots = snapshot.docs.map(d => ({
                     id: d.id,
                     ...d.data()
                 }));
-                slots.sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
-                setTimetableSlots(slots);
 
-                // NO separate status entries state needed anymore
-                // The status is IN the slot document itself now.
+                // Phase 2 & 3: Role-based Filtering
+                // Both Faculty and CR only see the current hour.
+                // Faculty additionally only see marked classes.
+                if (userRole === 'FACULTY' || userRole === 'REP') {
+                    slots = slots.filter(slot => {
+                        const start = parseTimeToMinutes(slot.startTime);
+                        const end = parseTimeToMinutes(slot.endTime);
+                        const isCurrentHour = currentTimeMinutes >= start && currentTimeMinutes <= end;
+
+                        if (userRole === 'FACULTY') {
+                            // Faculty: Marked only & Current hour only
+                            const isMarked = !!slot.facultyArrivalStatus;
+                            const isToday = slot.statusDate === todayDate;
+                            return isCurrentHour && isMarked && isToday;
+                        } else {
+                            // CR (REP): Current hour only
+                            return isCurrentHour;
+                        }
+                    });
+                }
+
+                slots.sort((a, b) => parseTimeToMinutes(a.startTime) - parseTimeToMinutes(b.startTime));
+                setTimetableSlots(slots);
             });
 
             setLoading(false);
-            return () => {
-                unsubSlots();
-            };
+            return () => unsubSlots();
         } catch (error) {
             console.error('Error fetching data:', error);
             setLoading(false);
@@ -276,7 +297,16 @@ const ClassStatusScreen = () => {
             const dayName = DAYS[now.getDay()];
             const docRef = doc(db, 'timetable', userDept, selectedYear, dayName, 'slots', slot.id);
 
-            // Toggle logic: If clicking the same status, clear it
+            // Time restriction check
+            const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+            const slotStartMinutes = parseTimeToMinutes(slot.startTime);
+            const slotEndMinutes = parseTimeToMinutes(slot.endTime);
+
+            if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
+                Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
+                return;
+            }
+
             if (slot.facultyArrivalStatus === arrivalStatus) {
                 await setDoc(docRef, {
                     facultyArrivalStatus: null,
@@ -286,12 +316,10 @@ const ClassStatusScreen = () => {
                     statusMarkedAt: null,
                     lastUpdated: serverTimestamp()
                 }, { merge: true });
-
                 Alert.alert('Success', 'Status cleared');
                 return;
             }
 
-            // Normal marking
             let currentClassStatus = 'BUSY';
             if (arrivalStatus === 'NOT_ARRIVED') {
                 currentClassStatus = 'FREE';
@@ -309,7 +337,6 @@ const ClassStatusScreen = () => {
             };
 
             await setDoc(docRef, slotData, { merge: true });
-
             Alert.alert('Success', 'Status marked successfully');
         } catch (error) {
             console.error('Error marking status:', error);
@@ -318,11 +345,7 @@ const ClassStatusScreen = () => {
     };
 
     const renderSlotItem = ({ item }) => {
-        // Status is now on the item itself
         let status = item;
-
-        // DAILY RESET CHECK:
-        // If the status was marked on a previous date, ignore it (effectively clear it for UI)
         if (status.statusDate && status.statusDate !== todayDate) {
             status = {
                 ...item,
@@ -334,13 +357,15 @@ const ClassStatusScreen = () => {
         }
 
         const isMarked = !!status.facultyArrivalStatus;
+        const now = new Date();
+        const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+        const slotStartMinutes = parseTimeToMinutes(item.startTime);
+        const slotEndMinutes = parseTimeToMinutes(item.endTime);
+        const isTimeValid = currentMinutes >= slotStartMinutes && currentMinutes <= slotEndMinutes;
 
-
-        // FACULTY VIEW
         if (userRole === 'FACULTY') {
             if (isMarked) {
-                // MARKED: Show Single Badge
-                let badgeColor = '#10B981'; // BUSY default (consistent with Timetable)
+                let badgeColor = '#10B981';
                 if (status.classStatus === 'FREE') badgeColor = '#EF4444';
                 if (status.classStatus === 'LATE') badgeColor = '#F1C40F';
 
@@ -350,9 +375,7 @@ const ClassStatusScreen = () => {
                             <View style={{ flex: 1, marginRight: 10 }}>
                                 <Text style={styles.periodLabel}>{item.timeSlot}</Text>
                                 <Text style={styles.subjectText}>{item.subjectName}</Text>
-                                <Text style={styles.facultyNameText}>
-                                    {item.facultyName || 'Faculty not assigned'}
-                                </Text>
+                                <Text style={styles.facultyNameText}>{item.facultyName || 'Faculty not assigned'}</Text>
                             </View>
                         </View>
                         <View style={styles.cardBody}>
@@ -367,16 +390,13 @@ const ClassStatusScreen = () => {
                     </View>
                 );
             } else {
-                // UNMARKED: Show Pending State (No Buttons)
                 return (
                     <View style={styles.card}>
                         <View style={styles.cardHeader}>
                             <View style={{ flex: 1, marginRight: 10 }}>
                                 <Text style={styles.periodLabel}>{item.timeSlot}</Text>
                                 <Text style={styles.subjectText}>{item.subjectName}</Text>
-                                <Text style={styles.facultyNameText}>
-                                    {item.facultyName || 'Faculty not assigned'}
-                                </Text>
+                                <Text style={styles.facultyNameText}>{item.facultyName || 'Faculty not assigned'}</Text>
                             </View>
                         </View>
                         <View style={styles.cardBody}>
@@ -390,16 +410,13 @@ const ClassStatusScreen = () => {
             }
         }
 
-        // REP VIEW (EDITABLE)
         return (
             <View style={styles.card}>
                 <View style={styles.cardHeader}>
                     <View style={{ flex: 1, marginRight: 10 }}>
                         <Text style={styles.periodLabel}>{item.timeSlot}</Text>
                         <Text style={styles.subjectText}>{item.subjectName}</Text>
-                        <Text style={styles.facultyNameText}>
-                            {item.facultyName || 'Faculty not assigned'}
-                        </Text>
+                        <Text style={styles.facultyNameText}>{item.facultyName || 'Faculty not assigned'}</Text>
                     </View>
                     {isMarked && (
                         <View style={styles.markedBadge}>
@@ -408,7 +425,6 @@ const ClassStatusScreen = () => {
                         </View>
                     )}
                 </View>
-
                 <View style={styles.cardBody}>
                     <Text style={styles.label}>Faculty Arrival Status:</Text>
                     <View style={styles.statusRow}>
@@ -417,31 +433,32 @@ const ClassStatusScreen = () => {
                             return (
                                 <TouchableOpacity
                                     key={s.value}
-                                    disabled={userRole !== 'REP'}
+                                    disabled={userRole !== 'REP' || !isTimeValid}
                                     style={[
                                         styles.statusButton,
                                         { borderColor: s.color },
-                                        isActive && { backgroundColor: s.color }
+                                        isActive && { backgroundColor: s.color },
+                                        !isTimeValid && styles.disabledButton
                                     ]}
                                     onPress={() => markStatus(item, s.value)}
                                 >
-                                    <Text style={[styles.statusButtonText, isActive && { color: '#fff' }]}>
+                                    <Text style={[styles.statusButtonText, isActive && { color: '#fff' }, !isTimeValid && { color: '#bdc3c7' }]}>
                                         {s.label}
                                     </Text>
                                 </TouchableOpacity>
                             );
                         })}
                     </View>
-
+                    {!isTimeValid && userRole === 'REP' && (
+                        <View style={styles.timeWarningContainer}>
+                            <Ionicons name="alert-circle-outline" size={16} color="#e67e22" />
+                            <Text style={styles.timeWarningText}>You can mark status only during the scheduled class time.</Text>
+                        </View>
+                    )}
                     {isMarked && userRole === 'REP' && (
                         <View style={styles.classStatusContainer}>
                             <Text style={styles.label}>Class Status Result:</Text>
-                            <View
-                                style={[
-                                    styles.classStatusBadge,
-                                    { backgroundColor: status.classStatus === 'FREE' ? '#EF4444' : (status.classStatus === 'LATE' ? '#F1C40F' : '#10B981') }
-                                ]}
-                            >
+                            <View style={[styles.classStatusBadge, { backgroundColor: status.classStatus === 'FREE' ? '#EF4444' : (status.classStatus === 'LATE' ? '#F1C40F' : '#10B981') }]}>
                                 <Text style={styles.classStatusText}>{status.classStatus}</Text>
                             </View>
                         </View>
@@ -470,16 +487,11 @@ const ClassStatusScreen = () => {
                     <Text style={styles.headerSubTitle}>{todayDate}</Text>
                 </View>
             </View>
-
             <View style={styles.filterSection}>
                 {userRole === 'REP' ? (
-                    <Text style={styles.infoText}>
-                        Marking status for {userDept} - {userYear}
-                    </Text>
+                    <Text style={styles.infoText}>Marking status for {userDept} - {userYear}</Text>
                 ) : (
-                    <Text style={styles.infoText}>
-                        Your assigned classes for today
-                    </Text>
+                    <Text style={styles.infoText}>Your assigned classes for today</Text>
                 )}
                 {userRole === 'FACULTY' && (
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.yearSelector}>
@@ -489,15 +501,12 @@ const ClassStatusScreen = () => {
                                 style={[styles.yearButton, selectedYear === y && styles.yearButtonActive]}
                                 onPress={() => setSelectedYear(y)}
                             >
-                                <Text style={[styles.yearButtonText, selectedYear === y && styles.yearButtonTextActive]}>
-                                    {y}
-                                </Text>
+                                <Text style={[styles.yearButtonText, selectedYear === y && styles.yearButtonTextActive]}>{y}</Text>
                             </TouchableOpacity>
                         ))}
                     </ScrollView>
                 )}
             </View>
-
             {timetableSlots.length === 0 ? (
                 <View style={styles.emptyContainer}>
                     <Ionicons name="calendar-outline" size={64} color="#ccc" />
@@ -516,215 +525,45 @@ const ClassStatusScreen = () => {
 };
 
 const styles = StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: '#f8f9fa',
-    },
-    header: {
-        backgroundColor: '#16a085',
-        padding: 20,
-        flexDirection: 'row',
-        alignItems: 'center',
-    },
-    backButton: {
-        marginRight: 15,
-    },
-    headerTitle: {
-        fontSize: 20,
-        fontWeight: 'bold',
-        color: '#fff',
-    },
-    headerSubTitle: {
-        fontSize: 14,
-        color: '#e0f2f1',
-    },
-    center: {
-        flex: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-    },
-    filterSection: {
-        padding: 15,
-        backgroundColor: '#fff',
-        borderBottomWidth: 1,
-        borderBottomColor: '#eee',
-    },
-    infoText: {
-        fontSize: 14,
-        color: '#2c3e50',
-        fontWeight: '600',
-        marginBottom: 10,
-    },
-    yearSelector: {
-        flexDirection: 'row',
-    },
-    yearButton: {
-        paddingHorizontal: 15,
-        paddingVertical: 8,
-        borderRadius: 20,
-        backgroundColor: '#f1f2f6',
-        marginRight: 10,
-    },
-    yearButtonActive: {
-        backgroundColor: '#16a085',
-    },
-    yearButtonText: {
-        fontSize: 12,
-        color: '#7f8c8d',
-    },
-    yearButtonTextActive: {
-        color: '#fff',
-        fontWeight: 'bold',
-    },
-    listContent: {
-        padding: 15,
-    },
-    card: {
-        backgroundColor: '#fff',
-        borderRadius: 12,
-        padding: 15,
-        marginBottom: 15,
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.1,
-        shadowRadius: 4,
-        elevation: 3,
-    },
-    cardHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'flex-start',
-        marginBottom: 15,
-        borderBottomWidth: 1,
-        borderBottomColor: '#f1f2f6',
-        paddingBottom: 10,
-    },
-    periodLabel: {
-        fontSize: 12,
-        color: '#95a5a6',
-        fontWeight: '600',
-    },
-    subjectText: {
-        fontSize: 16,
-        fontWeight: '700',
-        color: '#2c3e50',
-        marginTop: 2,
-    },
-    facultyNameText: {
-        fontSize: 12,
-        color: '#7f8c8d',
-        fontWeight: '500',
-        marginTop: 2,
-    },
-    markedBadge: {
-        backgroundColor: '#e8f5e9',
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 8,
-        alignItems: 'flex-end',
-    },
-    statusAlreadyMarkedText: {
-        fontSize: 10,
-        color: '#e67e22',
-        fontWeight: '700',
-        marginBottom: 2,
-    },
-    markedText: {
-        fontSize: 10,
-        color: '#2e7d32',
-        fontWeight: '600',
-    },
-    cardBody: {},
-    label: {
-        fontSize: 13,
-        color: '#7f8c8d',
-        marginBottom: 10,
-    },
-    statusRow: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-    },
-    statusButton: {
-        flex: 1,
-        paddingVertical: 10,
-        borderRadius: 8,
-        borderWidth: 1,
-        alignItems: 'center',
-        marginHorizontal: 4,
-    },
-    statusButtonText: {
-        fontSize: 10,
-        fontWeight: 'bold',
-    },
-    disabledButton: {
-        opacity: 0.3,
-        borderColor: '#ccc',
-    },
-    classStatusContainer: {
-        marginTop: 15,
-        flexDirection: 'row',
-        alignItems: 'center',
-    },
-    classStatusBadge: {
-        paddingHorizontal: 12,
-        paddingVertical: 5,
-        borderRadius: 15,
-        marginLeft: 10,
-    },
-    classStatusText: {
-        color: '#fff',
-        fontSize: 12,
-        fontWeight: 'bold',
-    },
-    emptyContainer: {
-        flex: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-        padding: 40,
-    },
-    emptyText: {
-        marginTop: 15,
-        fontSize: 16,
-        color: '#95a5a6',
-        textAlign: 'center',
-    },
-    bigStatusBadge: {
-        paddingVertical: 12,
-        borderRadius: 8,
-        alignItems: 'center',
-        justifyContent: 'center',
-        marginTop: 5,
-        marginBottom: 10,
-    },
-    bigStatusText: {
-        fontSize: 18,
-        fontWeight: 'bold',
-        color: '#fff',
-        letterSpacing: 1,
-    },
-    timestampText: {
-        fontSize: 11,
-        color: '#95a5a6',
-        textAlign: 'right',
-        fontStyle: 'italic',
-    },
-    pendingContainer: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        paddingVertical: 15,
-        backgroundColor: '#f8f9fa',
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: '#e1e4e8',
-        borderStyle: 'dashed'
-    },
-    pendingText: {
-        marginLeft: 8,
-        color: '#95a5a6',
-        fontSize: 14,
-        fontStyle: 'italic'
-    }
+    container: { flex: 1, backgroundColor: '#f8f9fa' },
+    header: { backgroundColor: '#16a085', padding: 20, flexDirection: 'row', alignItems: 'center' },
+    backButton: { marginRight: 15 },
+    headerTitle: { fontSize: 20, fontWeight: 'bold', color: '#fff' },
+    headerSubTitle: { fontSize: 14, color: '#e0f2f1' },
+    center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+    filterSection: { padding: 15, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#eee' },
+    infoText: { fontSize: 14, color: '#2c3e50', fontWeight: '600', marginBottom: 10 },
+    yearSelector: { flexDirection: 'row' },
+    yearButton: { paddingHorizontal: 15, paddingVertical: 8, borderRadius: 20, backgroundColor: '#f1f2f6', marginRight: 10 },
+    yearButtonActive: { backgroundColor: '#16a085' },
+    yearButtonText: { fontSize: 12, color: '#7f8c8d' },
+    yearButtonTextActive: { color: '#fff', fontWeight: 'bold' },
+    listContent: { padding: 15 },
+    card: { backgroundColor: '#fff', borderRadius: 12, padding: 15, marginBottom: 15, elevation: 3 },
+    cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 15, borderBottomWidth: 1, borderBottomColor: '#f1f2f6', paddingBottom: 10 },
+    periodLabel: { fontSize: 12, color: '#95a5a6', fontWeight: '600' },
+    subjectText: { fontSize: 16, fontWeight: '700', color: '#2c3e50', marginTop: 2 },
+    facultyNameText: { fontSize: 12, color: '#7f8c8d', fontWeight: '500', marginTop: 2 },
+    markedBadge: { backgroundColor: '#e8f5e9', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, alignItems: 'flex-end' },
+    statusAlreadyMarkedText: { fontSize: 10, color: '#e67e22', fontWeight: '700', marginBottom: 2 },
+    markedText: { fontSize: 10, color: '#2e7d32', fontWeight: '600' },
+    label: { fontSize: 13, color: '#7f8c8d', marginBottom: 10 },
+    statusRow: { flexDirection: 'row', justifyContent: 'space-between' },
+    statusButton: { flex: 1, paddingVertical: 10, borderRadius: 8, borderWidth: 1, alignItems: 'center', marginHorizontal: 4 },
+    statusButtonText: { fontSize: 10, fontWeight: 'bold' },
+    disabledButton: { opacity: 0.3, borderColor: '#ccc' },
+    classStatusContainer: { marginTop: 15, flexDirection: 'row', alignItems: 'center' },
+    classStatusBadge: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 15, marginLeft: 10 },
+    classStatusText: { color: '#fff', fontSize: 12, fontWeight: 'bold' },
+    emptyContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 40 },
+    emptyText: { marginTop: 15, fontSize: 16, color: '#95a5a6', textAlign: 'center' },
+    bigStatusBadge: { paddingVertical: 12, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginTop: 5, marginBottom: 10 },
+    bigStatusText: { fontSize: 18, fontWeight: 'bold', color: '#fff', letterSpacing: 1 },
+    timestampText: { fontSize: 11, color: '#95a5a6', textAlign: 'right', fontStyle: 'italic' },
+    pendingContainer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 15, backgroundColor: '#f8f9fa', borderRadius: 8, borderWidth: 1, borderColor: '#e1e4e8', borderStyle: 'dashed' },
+    pendingText: { marginLeft: 8, color: '#95a5a6', fontSize: 14, fontStyle: 'italic' },
+    timeWarningContainer: { flexDirection: 'row', alignItems: 'center', marginTop: 12, backgroundColor: '#fff7ed', padding: 8, borderRadius: 6, borderWidth: 1, borderColor: '#ffedd5' },
+    timeWarningText: { fontSize: 11, color: '#d97706', marginLeft: 6, fontWeight: '500' }
 });
 
 export default ClassStatusScreen;

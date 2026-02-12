@@ -6,26 +6,25 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
-import { updatePassword, reauthenticateWithCredential, EmailAuthProvider } from 'firebase/auth';
+import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-    ActivityIndicator,
-    Alert,
-    KeyboardAvoidingView,
-    Platform,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
-import { validateFacultyPassword } from '../utils/facultyPasswordValidator';
+import { calculatePasswordStrength, validateFacultyPassword } from '../utils/facultyPasswordValidator';
 
 const FacultyPasswordChangeScreen = () => {
   const router = useRouter();
@@ -73,16 +72,8 @@ const FacultyPasswordChangeScreen = () => {
    * Validate new password format
    */
   const validateNewPassword = (password) => {
-    if (!password) {
-      return { isValid: false, error: 'New password is required' };
-    }
-
-    if (!facultyName) {
-      return { isValid: false, error: 'Faculty name not found' };
-    }
-
-    // Validate faculty password format
-    const validation = validateFacultyPassword(password, facultyName);
+    // Validate faculty password security requirements
+    const validation = validateFacultyPassword(password);
     return validation;
   };
 
@@ -171,7 +162,7 @@ const FacultyPasswordChangeScreen = () => {
         style={styles.keyboardAvoidingView}
       >
         <View style={styles.header}>
-          <TouchableOpacity 
+          <TouchableOpacity
             onPress={() => router.back()}
             style={styles.backButton}
           >
@@ -191,8 +182,7 @@ const FacultyPasswordChangeScreen = () => {
               style={styles.infoIcon}
             />
             <Text style={styles.infoText}>
-              Your password must follow the faculty format:
-              <Text style={styles.formatBold}> {facultyName ? facultyName.toLowerCase().replace(/\s+/g, '') : 'name'}@1234</Text>
+              Your password must be at least 6 characters long and contain at least one number and one special character.
             </Text>
           </View>
 
@@ -242,7 +232,7 @@ const FacultyPasswordChangeScreen = () => {
               />
               <TextInput
                 style={styles.input}
-                placeholder={facultyName ? `${facultyName.toLowerCase().replace(/\s+/g, '')}@1234` : 'Format: name@1234'}
+                placeholder="Enter your new password"
                 placeholderTextColor="#999"
                 value={newPassword}
                 onChangeText={(text) => {
@@ -273,26 +263,46 @@ const FacultyPasswordChangeScreen = () => {
             {passwordError && <Text style={styles.errorText}>{passwordError}</Text>}
           </View>
 
-          {/* Password Format Requirements */}
+          {/* New Password Strength Indicator */}
+          {newPassword.length > 0 && (
+            <View style={styles.strengthContainer}>
+              <View style={styles.strengthBarBackground}>
+                <View
+                  style={[
+                    styles.strengthBar,
+                    {
+                      width: `${(calculatePasswordStrength(newPassword).score / 5) * 100}%`,
+                      backgroundColor: calculatePasswordStrength(newPassword).color
+                    }
+                  ]}
+                />
+              </View>
+              <Text style={[styles.strengthLabel, { color: calculatePasswordStrength(newPassword).color }]}>
+                Strength: {calculatePasswordStrength(newPassword).label}
+              </Text>
+            </View>
+          )}
+
+          {/* Password Security Requirements */}
           <View style={styles.requirementsBox}>
-            <Text style={styles.requirementsTitle}>Faculty Password Format:</Text>
+            <Text style={styles.requirementsTitle}>Security Requirements:</Text>
             <Text style={[
               styles.requirement,
-              newPassword.toLowerCase().startsWith(facultyName ? facultyName.toLowerCase().replace(/\s+/g, '') : '') ? styles.requirementMet : styles.requirementUnmet
+              newPassword.length >= 6 ? styles.requirementMet : styles.requirementUnmet
             ]}>
-              {newPassword.toLowerCase().startsWith(facultyName ? facultyName.toLowerCase().replace(/\s+/g, '') : '') ? '✓' : '○'} Starts with your name (lowercase, no spaces)
+              {newPassword.length >= 6 ? '✓' : '○'} At least 6 characters
             </Text>
             <Text style={[
               styles.requirement,
-              newPassword.includes('@') ? styles.requirementMet : styles.requirementUnmet
+              /\d/.test(newPassword) ? styles.requirementMet : styles.requirementUnmet
             ]}>
-              {newPassword.includes('@') ? '✓' : '○'} Contains @ symbol
+              {/\d/.test(newPassword) ? '✓' : '○'} Contains at least one number
             </Text>
             <Text style={[
               styles.requirement,
-              /\d{4}$/.test(newPassword) ? styles.requirementMet : styles.requirementUnmet
+              /[!@#$%^&*(),.?":{}|<>]/.test(newPassword) ? styles.requirementMet : styles.requirementUnmet
             ]}>
-              {/\d{4}$/.test(newPassword) ? '✓' : '○'} Ends with exactly 4 digits
+              {/[!@#$%^&*(),.?":{}|<>]/.test(newPassword) ? '✓' : '○'} Contains at least one special character
             </Text>
           </View>
 
@@ -352,9 +362,9 @@ const FacultyPasswordChangeScreen = () => {
           {/* Security Tips */}
           <View style={styles.tipsBox}>
             <Text style={styles.tipsTitle}>💡 Tips</Text>
-            <Text style={styles.tip}>• Your password must follow the faculty format: name@1234</Text>
-            <Text style={styles.tip}>• Example: anu@2321, anitha@1023</Text>
-            <Text style={styles.tip}>• Use lowercase name without spaces</Text>
+            <Text style={styles.tip}>• Choose a password that is easy for you to remember but hard for others to guess.</Text>
+            <Text style={styles.tip}>• Mix uppercase and lowercase letters for better security.</Text>
+            <Text style={styles.tip}>• Avoid using common words or your name in the password.</Text>
           </View>
         </ScrollView>
 
@@ -387,6 +397,7 @@ const FacultyPasswordChangeScreen = () => {
     </SafeAreaView>
   );
 };
+
 
 const styles = StyleSheet.create({
   container: {
@@ -581,6 +592,25 @@ const styles = StyleSheet.create({
     color: '#0f5f73',
     fontSize: 14,
     fontWeight: '500',
+  },
+  strengthContainer: {
+    marginTop: 8,
+    marginBottom: 12,
+  },
+  strengthBarBackground: {
+    height: 4,
+    backgroundColor: '#e0e0e0',
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  strengthBar: {
+    height: '100%',
+    borderRadius: 2,
+  },
+  strengthLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 4,
   },
 });
 

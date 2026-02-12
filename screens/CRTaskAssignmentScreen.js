@@ -1,23 +1,26 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { collection, doc, getDoc, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
 import {
-    ActivityIndicator,
-    Alert,
-    Animated,
-    Dimensions,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TouchableOpacity,
-    View
+  ActivityIndicator,
+  Alert,
+  Animated,
+  Dimensions,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { getCurrentAcademicYear, getYearDisplayLabel } from '../utils/academicYearManager';
+import { resolveDeptCode } from '../utils/todoHelpers';
 
 const { width } = Dimensions.get('window');
+
+
 
 const CRTaskAssignmentScreen = () => {
   const router = useRouter();
@@ -50,12 +53,12 @@ const CRTaskAssignmentScreen = () => {
   };
 
   useEffect(() => {
-    if (repUid) {
+    if (repUid && departmentId && yearId) {
       const unsubscribe = loadTasks();
       return unsubscribe;
     }
     return undefined;
-  }, [repUid]);
+  }, [repUid, departmentId, yearId]);
 
   const loadCRData = async () => {
     try {
@@ -69,10 +72,14 @@ const CRTaskAssignmentScreen = () => {
 
       const userData = userSnap.data();
       const currentYear = parseInt(userData.currentYear || userData.year_level || 1, 10);
-      const resolvedYearId = buildYearId(userData.yearId || userData.joiningYear || userData.year);
+      const resolvedYearId = `year_${currentYear}`;
 
       setCollegeId(userData.collegeId || null);
-      setDepartmentId(userData.departmentId || userData.departmentCode || null);
+      const rawDeptId = userData.departmentId || userData.departmentCode || null;
+      const rawDeptName = userData.department || userData.departmentName || '';
+
+      const resolvedDept = resolveDeptCode(rawDeptId, rawDeptName);
+      setDepartmentId(resolvedDept);
       setYearId(resolvedYearId);
       setRepUid(authUid);
       setSelectedYear(currentYear);
@@ -83,22 +90,24 @@ const CRTaskAssignmentScreen = () => {
   };
 
   const loadTasks = () => {
-    if (!repUid) return;
+    if (!repUid || !departmentId || !yearId) return;
 
     setLoading(true);
-    const tasksRef = query(
-      collection(db, 'todos'),
-      where('assignedTo', '==', repUid)
-    );
+    // USER REQUEST: Filter in code, not in query
+    const tasksRef = collection(db, 'taskAssignments', departmentId, yearId);
 
     const unsubscribe = onSnapshot(tasksRef,
       (snapshot) => {
-        const tasksData = snapshot.docs.map(doc => ({
+        const allTasks = snapshot.docs.map(doc => ({
           id: doc.id,
           ...doc.data()
         }));
-        tasksData.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
-        setTasks(tasksData);
+
+        // Show all tasks for this Year/Department (Implicitly assigned to this Class)
+        const myTasks = allTasks;
+
+        myTasks.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        setTasks(myTasks);
         setLoading(false);
       },
       (error) => {
@@ -129,7 +138,7 @@ const CRTaskAssignmentScreen = () => {
         completionDate: newStatus ? new Date().toISOString() : null
       };
 
-      const taskRef = doc(db, 'todos', task.id);
+      const taskRef = doc(db, 'taskAssignments', departmentId, yearId, task.id);
 
       await updateDoc(taskRef, {
         students: updatedStudents,
@@ -149,7 +158,7 @@ const CRTaskAssignmentScreen = () => {
         completed: !updatedSubTasks[subTaskIndex].completed
       };
 
-      const taskRef = doc(db, 'todos', task.id);
+      const taskRef = doc(db, 'taskAssignments', departmentId, yearId, task.id);
 
       await updateDoc(taskRef, {
         subTasks: updatedSubTasks,
@@ -169,7 +178,7 @@ const CRTaskAssignmentScreen = () => {
         completionDate: shouldComplete ? new Date().toISOString() : null
       }));
 
-      const taskRef = doc(db, 'todos', task.id);
+      const taskRef = doc(db, 'taskAssignments', departmentId, yearId, task.id);
 
       await updateDoc(taskRef, {
         students: updatedStudents,
@@ -201,12 +210,12 @@ const CRTaskAssignmentScreen = () => {
     const isExpanded = expandedTaskId === task.id;
     const hasStudents = task.students && task.students.length > 0;
     const hasSubTasks = task.subTasks && task.subTasks.length > 0;
-    
-    const completedCount = hasStudents 
-      ? task.students.filter(s => s.completed).length 
-      : hasSubTasks 
-      ? task.subTasks.filter(st => st.completed).length 
-      : 0;
+
+    const completedCount = hasStudents
+      ? task.students.filter(s => s.completed).length
+      : hasSubTasks
+        ? task.subTasks.filter(st => st.completed).length
+        : 0;
     const totalCount = hasStudents ? task.students.length : hasSubTasks ? task.subTasks.length : 0;
     const allSelected = totalCount > 0 && completedCount === totalCount;
 

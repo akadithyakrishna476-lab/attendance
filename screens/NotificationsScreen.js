@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { arrayUnion, collection, doc, onSnapshot, updateDoc, writeBatch } from 'firebase/firestore';
+import { useRouter } from 'expo-router';
+import { collection, doc, getDoc, onSnapshot, updateDoc, writeBatch } from 'firebase/firestore';
 import React, { useEffect, useState } from 'react';
-import { FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { fetchUserRole } from '../utils/authHelpers';
@@ -27,11 +28,53 @@ const formatDateTime = (timestamp) => {
 };
 
 const NotificationsScreen = () => {
+  const router = useRouter();
   const [notifications, setNotifications] = useState([]);
   const [userRole, setUserRole] = useState(null);
   const [crYear, setCrYear] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [sessionVisibleIds] = useState(new Set());
 
-  const normalizeRole = (value) => (value || '').toString().toLowerCase();
+  const normalizeRole = (value) => (value || '').toString().toLowerCase().trim();
+  const normalizeYear = (value) => {
+    const s = String(value || '').toLowerCase().trim();
+    if (s === 'all' || !s) return s;
+    return s.replace(/[^0-9a-z]/g, '').replace('year', '');
+  };
+
+  const getCanonicalRole = (role) => {
+    const r = normalizeRole(role);
+    if (['class_representative', 'representative', 'cr', 'rep', 'class representative'].includes(r)) return 'rep';
+    if (['faculty', 'teacher', 'staff', 'instructor'].includes(r)) return 'faculty';
+    return r;
+  };
+
+  const markAllRead = async (items) => {
+    try {
+      const unreadItems = items.filter(n => !n.read);
+      if (unreadItems.length === 0) return;
+
+      const batch = writeBatch(db);
+      unreadItems.forEach((n) => {
+        const docRef = doc(db, 'notifications', n.id);
+        batch.update(docRef, { read: true });
+      });
+      await batch.commit();
+    } catch (error) {
+      console.error('Failed to mark all as read', error);
+    }
+  };
+
+  const hasMarkedReadRef = React.useRef(false);
+
+  useEffect(() => {
+    // Sync visible notifications to track which ones should stay in view for this session
+    visibleNotifications.forEach(n => {
+      if (!n.read) sessionVisibleIds.add(n.id);
+    });
+
+    // Removed automatic markAllRead to respect manual "marking as read" requirement
+  }, [visibleNotifications, loading]);
 
   useEffect(() => {
     const user = auth.currentUser;
@@ -42,26 +85,49 @@ const NotificationsScreen = () => {
 
     const init = async () => {
       try {
+        setLoading(true);
+        // 1. Fetch Role
         const { role } = await fetchUserRole(user.uid, user.email);
         if (!isMounted) return;
         setUserRole(role);
 
-        // Load CR year if applicable
-        const roleNormalized = normalizeRole(role);
-        if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
+        // 2. Fetch CR Metadata (if applicable)
+        const roleCanonical = getCanonicalRole(role);
+        if (roleCanonical === 'rep') {
+          // Try storage first for speed
           const storedCRData = await AsyncStorage.getItem('crData');
-          if (storedCRData) {
+          if (storedCRData && isMounted) {
             const data = JSON.parse(storedCRData);
-            setCrYear(data.year);
+            setCrYear(data.currentYear || data.year);
+          }
+
+          // Double check or backfill from Firestore if missing
+          try {
+            const userDoc = await getDoc(doc(db, 'users', user.uid));
+            if (userDoc.exists() && isMounted) {
+              const uData = userDoc.data();
+              const liveYear = uData.crYear || uData.currentYear || uData.year;
+              if (liveYear) setCrYear(liveYear);
+            }
+          } catch (err) {
+            console.warn('Metadata double-check failed', err);
           }
         }
 
+        // 3. Start Notification Listener
         unsub = onSnapshot(collection(db, 'notifications'), (snap) => {
           const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-          setNotifications(items);
+          if (isMounted) {
+            setNotifications(items);
+            setLoading(false);
+          }
+        }, (err) => {
+          console.error('Notification listener error:', err);
+          if (isMounted) setLoading(false);
         });
       } catch (e) {
         console.warn('Notifications load failed:', e.message);
+        if (isMounted) setLoading(false);
       }
     };
 
@@ -71,31 +137,28 @@ const NotificationsScreen = () => {
       isMounted = false;
       if (unsub) unsub();
     };
-  }, []);
+  }, [auth.currentUser?.uid]);
+
 
   const visibleNotifications = React.useMemo(() => {
+    const userRoleCanonical = getCanonicalRole(userRole);
+    const userYearStr = normalizeYear(crYear);
+
     return notifications
       .filter((n) => {
-        // Deletion check
-        const roleNormalized = normalizeRole(userRole);
-        if (roleNormalized === 'faculty') {
+        // Deletion check (faculty only)
+        if (userRoleCanonical === 'faculty') {
           if (n.facultyDeleted) return false;
-          // Strict Isolation: Faculty only see notifications for things they sent
           if (n.facultyUid && n.facultyUid !== auth.currentUser?.uid) return false;
-        } else if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
-          if (n.deletedByUids && Array.isArray(n.deletedByUids) && n.deletedByUids.includes(auth.currentUser?.uid)) {
-            return false;
-          }
         }
 
-        const targetRole = normalizeRole(n.recipientRole);
+        const targetRoleCanonical = getCanonicalRole(n.recipientRole);
         if (!auth.currentUser) return false;
 
-        // Basic role and recipient matching
         let isMatch = false;
         if (n.recipientUid && n.recipientUid === auth.currentUser.uid) {
           isMatch = true;
-        } else if (targetRole && roleNormalized && targetRole === roleNormalized) {
+        } else if (targetRoleCanonical && userRoleCanonical && targetRoleCanonical === userRoleCanonical) {
           isMatch = true;
         } else if (n.recipient === 'all') {
           isMatch = true;
@@ -104,10 +167,17 @@ const NotificationsScreen = () => {
         if (!isMatch) return false;
 
         // Year-based filtering for CRs
-        if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
-          if (!n.targetYear || n.targetYear === 'all') return true;
-          return n.targetYear === crYear;
+        if (userRoleCanonical === 'rep') {
+          const notificationYearStr = normalizeYear(n.targetYear);
+          if (!notificationYearStr || notificationYearStr === 'all') {
+            // allow
+          } else if (notificationYearStr !== userYearStr) {
+            return false;
+          }
         }
+
+        // Final status filtering: show unread OR those unread at start of session
+        if (n.read && !sessionVisibleIds.has(n.id)) return false;
 
         return true;
       })
@@ -118,76 +188,15 @@ const NotificationsScreen = () => {
       });
   }, [notifications, userRole, crYear]);
 
-  const handleDeleteNotification = async (id) => {
-    Alert.alert(
-      'Delete Notification',
-      'Are you sure you want to delete this notification?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const docRef = doc(db, 'notifications', id);
-              const roleNormalized = normalizeRole(userRole);
-              if (roleNormalized === 'faculty') {
-                await updateDoc(docRef, { facultyDeleted: true });
-              } else {
-                await updateDoc(docRef, {
-                  deletedByUids: arrayUnion(auth.currentUser.uid)
-                });
-              }
-            } catch (error) {
-              console.error('Failed to delete notification', error);
-              Alert.alert('Error', 'Could not delete notification.');
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const handleDeleteAllNotifications = async () => {
-    if (visibleNotifications.length === 0) return;
-
-    Alert.alert(
-      'Delete All',
-      'Are you sure you want to clear all notifications?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete All',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const batch = writeBatch(db);
-              const roleNormalized = normalizeRole(userRole);
-              const uid = auth.currentUser.uid;
-              visibleNotifications.forEach((n) => {
-                const docRef = doc(db, 'notifications', n.id);
-                if (roleNormalized === 'faculty') {
-                  batch.update(docRef, { facultyDeleted: true });
-                } else {
-                  batch.update(docRef, { deletedByUids: arrayUnion(uid) });
-                }
-              });
-              await batch.commit();
-            } catch (error) {
-              console.error('Failed to clear notifications', error);
-              Alert.alert('Error', 'Could not clear notifications.');
-            }
-          },
-        },
-      ]
-    );
-  };
-
   const markAsRead = async (item) => {
     try {
       if (!item.id) return;
       const ref = doc(db, 'notifications', item.id);
       await updateDoc(ref, { read: true });
+
+      if (item.type === 'announcement') {
+        router.push({ pathname: '/send-announcement', params: { mode: 'view' } });
+      }
     } catch (e) {
       console.warn('Failed to mark read', e);
     }
@@ -196,18 +205,15 @@ const NotificationsScreen = () => {
   const renderItem = ({ item }) => (
     <View style={styles.notificationWrapper}>
       <TouchableOpacity
-        style={[styles.item, item.read ? styles.read : styles.unread]}
+        style={styles.item}
         onPress={() => markAsRead(item)}
       >
-        <Text style={styles.itemTitle}>{item.title || 'Announcement'}</Text>
-        {item.body ? <Text style={styles.itemBody}>{item.body}</Text> : null}
+        <View style={styles.headerRow}>
+          <Text style={styles.itemTitle}>{item.title || 'Notification'}</Text>
+          {!item.read && <View style={styles.unreadDot} />}
+        </View>
+        <Text style={styles.itemBody}>{item.body}</Text>
         <Text style={styles.itemTime}>{formatDateTime(item.timestamp)}</Text>
-      </TouchableOpacity>
-      <TouchableOpacity
-        style={styles.deleteButton}
-        onPress={() => handleDeleteNotification(item.id)}
-      >
-        <Ionicons name="trash-outline" size={18} color="#e74c3c" />
       </TouchableOpacity>
     </View>
   );
@@ -215,28 +221,22 @@ const NotificationsScreen = () => {
   return (
     <SafeAreaView style={styles.container}>
       <Text style={styles.title}>Notifications</Text>
-      {visibleNotifications.length === 0 ? (
+      {loading ? (
         <View style={styles.center}>
-          <Text style={styles.sub}>
-            No new notifications{userRole ? ` for ${normalizeRole(userRole)}` : ''}
-          </Text>
+          <ActivityIndicator size="large" color="#0f5f73" />
+        </View>
+      ) : visibleNotifications.length === 0 ? (
+        <View style={styles.center}>
+          <Ionicons name="notifications-off-outline" size={48} color="#bdc3c7" />
+          <Text style={styles.sub}>No new notifications</Text>
         </View>
       ) : (
         <FlatList
           data={visibleNotifications}
           keyExtractor={(i) => i.id}
           renderItem={renderItem}
-          contentContainerStyle={{ padding: 12 }}
+          contentContainerStyle={{ padding: 12, paddingBottom: 40 }}
         />
-      )}
-      {visibleNotifications.length > 0 && (
-        <TouchableOpacity
-          style={styles.clearAllButton}
-          onPress={handleDeleteAllNotifications}
-        >
-          <Ionicons name="trash-outline" size={14} color="#e74c3c" />
-          <Text style={styles.clearAllText}>Clear All Notifications</Text>
-        </TouchableOpacity>
       )}
     </SafeAreaView>
   );
@@ -245,39 +245,24 @@ const NotificationsScreen = () => {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#f8f9fa' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  title: { fontSize: 18, fontWeight: '700', color: '#2c3e50' },
-  sub: { marginTop: 8, color: '#7f8c8d' },
+  title: { fontSize: 22, fontWeight: '700', color: '#0f5f73', padding: 20, paddingBottom: 10 },
+  sub: { marginTop: 8, color: '#7f8c8d', fontSize: 16 },
   notificationWrapper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
+    marginBottom: 10,
     backgroundColor: '#ffffff',
-    borderRadius: 8,
-    overflow: 'hidden',
+    borderRadius: 12,
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOpacity: 0.08,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
   },
-  item: { flex: 1, padding: 12 },
-  deleteButton: {
-    padding: 12,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  clearAllButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 12,
-    margin: 12,
-    borderWidth: 1,
-    borderColor: '#e74c3c',
-    borderRadius: 8,
-    borderStyle: 'dashed',
-  },
-  clearAllText: {
-    color: '#e74c3c',
-    fontSize: 12,
-    fontWeight: '600',
-    marginLeft: 6,
-  },
+  item: { padding: 16 },
+  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  itemTitle: { fontSize: 16, fontWeight: '600', color: '#2c3e50', flex: 1 },
+  unreadDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#e74c3c' },
+  itemBody: { fontSize: 14, color: '#576b70', marginTop: 4, marginBottom: 8 },
+  itemTime: { fontSize: 12, color: '#95a5a6' },
 });
 
 export default NotificationsScreen;

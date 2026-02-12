@@ -15,19 +15,9 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { loadAcademicYear } from '../utils/academicYearManager';
+import { getBatchAdvisors, resolveDeptCode } from '../utils/todoHelpers';
 
-const resolveDeptCode = (raw) => {
-  if (!raw) return 'UNKNOWN';
-  const s = raw.toString().toUpperCase().trim();
-  if (s.includes('INFORMATION TECHNOLOGY') || s === 'IT') return 'IT';
-  if (s.includes('COMPUTER SCIENCE') || s === 'CSE' || s === 'CS') return 'CSE';
-  if (s.includes('ELECTRONICS') || s === 'ECE') return 'ECE';
-  if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
-  if (s.includes('CIVIL')) return 'CIVIL';
-  if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
-  if (s.includes('ARTIFICIAL INTELLIGENCE') || s === 'AIDS' || s === 'AI') return 'AIDS';
-  return s;
-};
+
 
 const CRDashboard = () => {
   const router = useRouter();
@@ -35,6 +25,7 @@ const CRDashboard = () => {
   const [userName, setUserName] = useState('Class Representative');
   const [tasks, setTasks] = useState([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   useEffect(() => {
     const init = async () => {
@@ -53,7 +44,7 @@ const CRDashboard = () => {
           const updatedProfile = await syncCRProfileWithFirestore(authUid);
           await fetchAdvisorDetails(authUid, updatedProfile);
           if (updatedProfile) {
-            setupTasksSubscription(updatedProfile);
+            setupTasksSubscription(updatedProfile.departmentId || updatedProfile.departmentName, updatedProfile.joiningYear, updatedProfile.departmentName);
           }
         }
       };
@@ -88,23 +79,21 @@ const CRDashboard = () => {
       }
 
       if (foundCRData) {
-        const advisorId = foundCRData.facultyId || foundCRData.advisorId || foundCRData.assignedBy;
-        if (advisorId) {
-          const advisorRef = doc(db, 'faculty', advisorId);
-          const advisorSnap = await getDoc(advisorRef);
-          if (advisorSnap.exists()) {
-            const adData = advisorSnap.data();
-            const adName = adData.name || adData.facultyName || 'Staff Advisor';
+        const joiningYear = foundCRData.joiningYear || foundCRData.year;
+        const departmentId = foundCRData.departmentId || foundCRData.departmentName || foundCRData.department;
+        const departmentNameStr = foundCRData.departmentName || foundCRData.department || '';
 
-            setCRData(prev => {
-              const newData = { ...prev, advisorName: adName, advisorId: advisorId };
-              AsyncStorage.setItem('crData', JSON.stringify(newData)).catch(() => { });
-              return newData;
-            });
+        const advisors = await getBatchAdvisors(joiningYear, departmentId, departmentNameStr);
+        if (advisors.length > 0) {
+          const adNames = advisors.map(a => a.name).join(', ');
+          setCRData(prev => {
+            const newData = { ...prev, advisorName: adNames, advisors: advisors };
+            AsyncStorage.setItem('crData', JSON.stringify(newData)).catch(() => { });
+            return newData;
+          });
 
-            setupTasksSubscription(advisorId);
-            return;
-          }
+          setupTasksSubscription(departmentId, joiningYear, departmentNameStr);
+          return;
         }
       }
 
@@ -227,20 +216,10 @@ const CRDashboard = () => {
       const deptCode = (departmentId || '').toUpperCase().trim();
       const deptNameStr = (departmentName || '').toUpperCase().trim();
 
-      const saQuery = query(collection(db, 'staffAdvisors'), where('isStaffAdvisor', '==', true));
-      const saSnap = await getDocs(saQuery);
-
-      const match = saSnap.docs.find(d => {
-        const dData = d.data();
-        const dYear = dData.joiningYear?.toString();
-        const dDept = (dData.departmentId || dData.departmentName || dData.department || '').toUpperCase().trim();
-        return (dYear === targetYearStr) && (dDept === deptCode || dDept === deptNameStr);
-      });
-
-      if (match) {
-        const advisorData = match.data();
-        const adName = advisorData.advisorName || advisorData.facultyName || advisorData.name;
-        setCRData(prev => ({ ...prev, advisorName: adName }));
+      const advisors = await getBatchAdvisors(joiningYear, departmentId, departmentName);
+      if (advisors.length > 0) {
+        const adNames = advisors.map(a => a.name).join(', ');
+        setCRData(prev => ({ ...prev, advisorName: adNames, advisors: advisors }));
       }
     } catch (e) {
       console.error('[CRDashboard] Advisor sync error:', e);
@@ -266,19 +245,26 @@ const CRDashboard = () => {
     }
   };
 
-  const setupTasksSubscription = (advId) => {
-    if (!advId) return;
+  const setupTasksSubscription = (dept, year, deptNameContext = '') => {
+    if (!dept || !year) {
+      console.warn('[CRDashboard] Missing dept or year for subscription');
+      return;
+    }
 
-    console.log('[CRDashboard] Subscribing to tasks with advisorId:', advId);
+    const resolvedDept = resolveDeptCode(dept, deptNameContext);
+    const yearStr = year.toString();
 
-    const q = query(
-      collection(db, 'todos'),
-      where('advisorId', '==', advId)
-    );
+    console.log(`[CRDashboard] Subscribing to unified tasks: todo/${resolvedDept}/${yearStr}`);
+
+    const q = collection(db, 'todo', resolvedDept, yearStr);
 
     setLoadingTasks(true);
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const taskList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const taskList = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        status: doc.data().status || (doc.data().completed ? 'completed' : 'pending')
+      }));
       console.log('[CRDashboard] Received dashboard tasks:', taskList.length);
       setTasks(taskList);
       setLoadingTasks(false);
@@ -289,6 +275,57 @@ const CRDashboard = () => {
 
     return unsubscribe;
   };
+
+  const normalizeRole = (value) => (value || '').toString().toLowerCase().trim();
+  const normalizeYear = (value) => {
+    const s = String(value || '').toLowerCase().trim();
+    if (s === 'all' || !s) return s;
+    return s.replace(/[^0-9a-z]/g, '').replace('year', '');
+  };
+
+  const getCanonicalRole = (role) => {
+    const r = normalizeRole(role);
+    if (['class_representative', 'representative', 'cr', 'rep', 'class representative'].includes(r)) return 'rep';
+    if (['faculty', 'teacher', 'staff', 'instructor'].includes(r)) return 'faculty';
+    return r;
+  };
+
+  useEffect(() => {
+    const user = auth.currentUser;
+    if (!user || !crData?.currentYear) return undefined;
+
+    const userYearStr = normalizeYear(crData.currentYear);
+
+    const q = query(
+      collection(db, 'notifications'),
+      where('read', '==', false)
+    );
+
+    const unsubscribe = onSnapshot(q, (snap) => {
+      const unread = snap.docs.filter((d) => {
+        const data = d.data();
+
+        // Role match
+        const recipientRoleCanonical = getCanonicalRole(data.recipientRole);
+        if (recipientRoleCanonical !== 'rep' && data.recipient !== 'all') return false;
+
+        // Year match
+        const notificationYearStr = normalizeYear(data.targetYear);
+        if (notificationYearStr && notificationYearStr !== 'all' && notificationYearStr !== userYearStr) {
+          return false;
+        }
+
+        // Deletion check
+        if (data.deletedByUids && Array.isArray(data.deletedByUids) && data.deletedByUids.includes(user.uid)) {
+          return false;
+        }
+        return true;
+      });
+      setUnreadCount(unread.length);
+    });
+
+    return () => unsubscribe();
+  }, [crData?.currentYear]);
 
   const handleLogout = () => {
     Alert.alert('Logout', 'Are you sure?', [
@@ -329,7 +366,14 @@ const CRDashboard = () => {
         </View>
         <View style={styles.headerRight}>
           <TouchableOpacity style={styles.iconButton} onPress={() => router.push('/notifications')}>
-            <Ionicons name="notifications-outline" size={22} color="#ffffff" />
+            <View>
+              <Ionicons name="notifications-outline" size={22} color="#ffffff" />
+              {unreadCount > 0 && (
+                <View style={styles.badge}>
+                  <Text style={styles.badgeText}>{unreadCount > 9 ? '9+' : unreadCount}</Text>
+                </View>
+              )}
+            </View>
           </TouchableOpacity>
           <TouchableOpacity style={styles.iconButton} onPress={handleLogout}>
             <Ionicons name="log-out-outline" size={20} color="#ffffff" />
@@ -477,6 +521,24 @@ const styles = StyleSheet.create({
   statBox: { alignItems: 'center' },
   statVal: { fontSize: 20, fontWeight: '700', color: '#2c3e50' },
   statLab: { fontSize: 10, color: '#7f8c8d', marginTop: 2, textTransform: 'uppercase', letterSpacing: 0.5 },
+  badge: {
+    position: 'absolute',
+    right: -6,
+    top: -6,
+    backgroundColor: '#e74c3c',
+    borderRadius: 9,
+    width: 18,
+    height: 18,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: '#0f5f73',
+  },
+  badgeText: {
+    color: '#ffffff',
+    fontSize: 9,
+    fontWeight: '800',
+  },
 });
 
 export default CRDashboard;

@@ -2,8 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { createUserWithEmailAndPassword } from 'firebase/auth';
 import { collection, doc, getDocs, query, serverTimestamp, setDoc, where } from 'firebase/firestore';
-import React, { useEffect, useState } from 'react';
-import { validateFacultyPassword } from '../utils/facultyPasswordValidator';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -20,6 +19,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { calculatePasswordStrength, validateFacultyPassword } from '../utils/facultyPasswordValidator';
 
 const FacultyRegisterScreen = () => {
   const router = useRouter();
@@ -167,19 +167,19 @@ const FacultyRegisterScreen = () => {
     if (!password.trim()) {
       newErrors.password = 'Password is required';
     } else {
-      // Validate faculty password format
-      const passwordValidation = validateFacultyPassword(password, facultyName);
+      // Validate faculty password security requirements
+      const passwordValidation = validateFacultyPassword(password);
       if (!passwordValidation.isValid) {
         newErrors.password = passwordValidation.error;
       }
     }
-    
+
     if (!confirmPassword.trim()) {
       newErrors.confirmPassword = 'Please confirm your password';
     } else if (password !== confirmPassword) {
       newErrors.confirmPassword = 'Passwords do not match';
     }
-    
+
     if (!designation.trim()) newErrors.designation = 'Designation is required';
     if (!selectedCollege) newErrors.college = 'College is required';
     if (!selectedDepartment) newErrors.department = 'Department is required';
@@ -188,31 +188,31 @@ const FacultyRegisterScreen = () => {
     return Object.keys(newErrors).length === 0;
   };
 
-  // Faculty Name - allow only letters and spaces, minimum 3 characters
   const handleFacultyNameChange = (text) => {
-    // Filter to allow only letters and spaces
-    const filteredText = text
-      .split('')
-      .filter(char => /[a-zA-Z\s]/.test(char))
-      .join('');
+    setFacultyName(text);
 
-    setFacultyName(filteredText);
-    setErrors(prev => ({ ...prev, facultyName: undefined }));
-
-    // Show helper text if input contains invalid characters
-    if (filteredText !== text) {
-      setFacultyNameError('Letters and spaces only');
-      setTimeout(() => setFacultyNameError(''), 3000);
+    // Show error text if input contains invalid characters (anything other than letters and spaces)
+    const isValid = /^[a-zA-Z\s]*$/.test(text);
+    if (!isValid && text.length > 0) {
+      setErrors(prev => ({ ...prev, facultyName: 'Invalid name format' }));
     } else {
-      setFacultyNameError('');
+      setErrors(prev => ({ ...prev, facultyName: undefined }));
     }
+
+    setFacultyNameError('');
   };
 
   // Email validation - show helper text
   const handleEmailChange = (text) => {
     const lowerText = text.toLowerCase();
     setEmail(lowerText);
-    setErrors(prev => ({ ...prev, email: undefined }));
+
+    // Real-time email validation
+    if (lowerText.length > 0 && !isValidEmail(lowerText)) {
+      setErrors(prev => ({ ...prev, email: 'Invalid email address' }));
+    } else {
+      setErrors(prev => ({ ...prev, email: undefined }));
+    }
 
     // Clear helper text
     setEmailError('');
@@ -416,7 +416,7 @@ const FacultyRegisterScreen = () => {
                   onFocus={() => setFocusedField('facultyName')}
                   onBlur={() => setFocusedField(null)}
                 />
-                {facultyNameError && <Text style={styles.helperText}>{facultyNameError}</Text>}
+                {facultyNameError && <Text style={styles.errorText}>{facultyNameError}</Text>}
                 {errors.facultyName && <Text style={styles.errorText}>{errors.facultyName}</Text>}
               </View>
 
@@ -472,6 +472,27 @@ const FacultyRegisterScreen = () => {
                     <Ionicons name={passwordVisible ? 'eye' : 'eye-off'} size={20} color="#7f8c8d" />
                   </TouchableOpacity>
                 </View>
+
+                {/* Password Strength Indicator */}
+                {password.length > 0 && (
+                  <View style={styles.strengthContainer}>
+                    <View style={styles.strengthBarBackground}>
+                      <View
+                        style={[
+                          styles.strengthBar,
+                          {
+                            width: `${(calculatePasswordStrength(password).score / 5) * 100}%`,
+                            backgroundColor: calculatePasswordStrength(password).color
+                          }
+                        ]}
+                      />
+                    </View>
+                    <Text style={[styles.strengthLabel, { color: calculatePasswordStrength(password).color }]}>
+                      Strength: {calculatePasswordStrength(password).label}
+                    </Text>
+                  </View>
+                )}
+
                 {passwordError && <Text style={styles.inlineWarning}>{passwordError}</Text>}
                 {errors.password && <Text style={styles.errorText}>{errors.password}</Text>}
               </View>
@@ -713,7 +734,7 @@ const FacultyRegisterScreen = () => {
           </ScrollView>
         </TouchableWithoutFeedback>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </SafeAreaView >
   );
 };
 
@@ -862,6 +883,25 @@ const styles = StyleSheet.create({
   },
   disabledButton: {
     opacity: 0.6,
+  },
+  strengthContainer: {
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  strengthBarBackground: {
+    height: 4,
+    backgroundColor: '#e0e0e0',
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  strengthBar: {
+    height: '100%',
+    borderRadius: 2,
+  },
+  strengthLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 4,
   },
 });
 

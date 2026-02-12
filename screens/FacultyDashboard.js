@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
 import { sendPasswordResetEmail, signOut } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
 import {
   Alert,
@@ -14,6 +14,8 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { startFacultyNotificationListener, stopFacultyNotificationListener } from '../utils/facultyNotificationService';
+import { addNotificationReceivedListener, addNotificationResponseReceivedListener, recordPeriodNotification } from '../utils/notificationHelper';
 
 const menuItems = [
   {
@@ -64,14 +66,6 @@ const menuItems = [
     description: 'Assign tasks to students',
     screen: 'FacultyTaskAssignment',
   },
-  {
-    id: '8',
-    title: 'Announcements',
-    icon: 'megaphone',
-    color: '#b56a2b', // muted orange
-    description: 'Send to Class Reps',
-    screen: 'Announcements',
-  },
 ];
 
 const FacultyDashboard = () => {
@@ -79,6 +73,7 @@ const FacultyDashboard = () => {
   const [facultyData, setFacultyData] = useState(null);
   const [isStaffAdvisor, setIsStaffAdvisor] = useState(false);
   const [userName, setUserName] = useState('Faculty');
+  const [unreadCount, setUnreadCount] = useState(0);
 
   const [profileData, setProfileData] = useState({
     name: '',
@@ -147,10 +142,57 @@ const FacultyDashboard = () => {
 
   // Notifications are disabled in Expo Go (SDK 53+)
   // Push notifications will be available in a development build
+  // Handle Personalized Class Notifications
   useEffect(() => {
-    // TODO: Implement push notifications in development build
-    // For now, just return without initializing anything
-    // This prevents Expo Go from throwing errors about missing projectId
+    const user = auth.currentUser;
+    if (!user) return;
+
+    // 1. Start real-time listener for FUTURE scheduling (Local Alarms)
+    const unsubListener = startFacultyNotificationListener(user.uid);
+
+    // 2. Listen for local notifications being triggered in foreground
+    let unsubNotify = null;
+    let unsubResponse = null;
+
+    // Record to Firestore when notification triggers in foreground
+    addNotificationReceivedListener(notification => {
+      const data = notification.request.content.data;
+      if (data && data.slotId) {
+        recordPeriodNotification(data);
+      }
+    }).then(u => { unsubNotify = u; });
+
+    // Record to Firestore when user clicks a notification (from background)
+    addNotificationResponseReceivedListener(response => {
+      const data = response.notification.request.content.data;
+      if (data && data.slotId) {
+        recordPeriodNotification(data);
+      }
+    }).then(u => { unsubResponse = u; });
+
+    return () => {
+      if (unsubListener) stopFacultyNotificationListener();
+      if (unsubNotify) unsubNotify.remove();
+      if (unsubResponse) unsubResponse.remove();
+    };
+  }, [auth.currentUser?.uid]);
+
+  // Listen for unread notifications count
+  useEffect(() => {
+    const user = auth.currentUser;
+    if (!user) return;
+
+    const q = query(
+      collection(db, 'notifications'),
+      where('recipientUid', '==', user.uid),
+      where('read', '==', false)
+    );
+
+    const unsub = onSnapshot(q, (snapshot) => {
+      setUnreadCount(snapshot.docs.length);
+    });
+
+    return unsub;
   }, []);
 
 
@@ -236,6 +278,13 @@ const FacultyDashboard = () => {
             accessibilityLabel="Notifications"
           >
             <Ionicons name="notifications-outline" size={22} color="#ffffff" />
+            {unreadCount > 0 && (
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </Text>
+              </View>
+            )}
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.iconButton}
@@ -560,6 +609,25 @@ const styles = StyleSheet.create({
   },
   cancelText: {
     color: '#e74c3c',
+  },
+  badge: {
+    position: 'absolute',
+    top: 2,
+    right: 2,
+    backgroundColor: '#e74c3c',
+    borderRadius: 9,
+    minWidth: 16,
+    height: 16,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 2,
+    borderWidth: 1.5,
+    borderColor: '#0f5f73',
+  },
+  badgeText: {
+    color: '#ffffff',
+    fontSize: 9,
+    fontWeight: '800',
   },
 });
 

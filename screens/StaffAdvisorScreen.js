@@ -31,6 +31,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { buildStaffAdvisorsArray, getBatchAdvisors, getTodoCollectionRef, getTodoDocRef, resolveDeptCode } from '../utils/todoHelpers';
 
 const StaffAdvisorScreen = () => {
   const navigation = useNavigation();
@@ -45,6 +46,7 @@ const StaffAdvisorScreen = () => {
   const [isStaffAdvisor, setIsStaffAdvisor] = useState(false);
   const [advisorJoiningYear, setAdvisorJoiningYear] = useState(null);
   const [advisorDept, setAdvisorDept] = useState(null);
+  const [advisorList, setAdvisorList] = useState([]); // Added for multiple advisors
   const [activeTab, setActiveTab] = useState('overview');
 
   // Enrollment State
@@ -125,7 +127,8 @@ const StaffAdvisorScreen = () => {
       if (staffAdvisorSnap.exists()) {
         const advisorData = staffAdvisorSnap.data();
         const deptCode = resolveDeptCode(
-          advisorData.departmentId || advisorData.department || advisorData.departmentName || userData?.departmentId || userData?.department || 'UNKNOWN'
+          advisorData.departmentId || advisorData.department || advisorData.departmentName || userData?.departmentId || userData?.department || 'UNKNOWN',
+          advisorData.departmentName || userData?.departmentName || ''
         );
         const yearId = advisorData.yearId || buildYearId(advisorData.joiningYear || advisorData.year || advisorData.advisorJoiningYear);
         const joiningYear = yearId ? yearId.replace('year_', '') : '';
@@ -157,7 +160,10 @@ const StaffAdvisorScreen = () => {
           setAdvisorJoiningYear(joiningYear);
 
           // Auto-connect and Subscribe
-          const deptCode = resolveDeptCode(data.departmentId || data.department || data.departmentCode || data.dept || 'UNKNOWN');
+          const deptCode = resolveDeptCode(
+            data.departmentId || data.department || data.departmentCode || data.dept || 'UNKNOWN',
+            data.departmentName || data.department || ''
+          );
           setAdvisorDept(deptCode);
 
           await setDoc(
@@ -216,28 +222,24 @@ const StaffAdvisorScreen = () => {
             return;
           }
 
-          const advisorQuery = query(
-            collection(db, 'faculty'),
-            where('isStaffAdvisor', '==', true),
-            where('advisorJoiningYear', '==', joiningYear),
-            where('department', '==', dept),
-            limit(1)
-          );
+          // Fetch ALL advisors for this batch using consolidated helper
+          const advisors = await getBatchAdvisors(joiningYear, dept, dept);
+          if (advisors.length > 0) {
+            console.log('[StaffAdvisor] Found Batch Advisors:', advisors.map(a => a.name));
+            const firstAdvisorId = advisors[0].id;
+            const allNames = advisors.map(a => a.name).join(', ');
 
-          console.log('[StaffAdvisor] Fetching advisor document...');
-          const advisorSnap = await getDocs(advisorQuery);
-          if (!advisorSnap.empty) {
-            const advisorDoc = advisorSnap.docs[0];
-            const advisorData = advisorDoc.data();
-            console.log('[StaffAdvisor] Found Advisor:', advisorData.name);
-            setFacultyId(advisorDoc.id);
+            setFacultyId(firstAdvisorId);
             setIsStaffAdvisor(true);
             setAdvisorJoiningYear(joiningYear);
-            setupRealtimeSubscriptions(advisorDoc.id, joiningYear);
-            setConnectedRep({ id: user.uid, name: data.name, joiningYear: data.joiningYear });
-            setUserData(prev => ({ ...prev, advisorName: advisorData.name }));
+            setAdvisorDept(repDeptCode);
+            setAdvisorList(advisors);
+
+            setupRealtimeSubscriptions(firstAdvisorId, joiningYear, repDeptCode);
+            setConnectedReps([{ id: user.uid, name: data.name, joiningYear: data.joiningYear }]);
+            setUserData(prev => ({ ...prev, advisorName: allNames }));
           } else {
-            console.warn('[StaffAdvisor] No advisor found for:', { joiningYear, dept });
+            console.warn('[StaffAdvisor] No advisor found for batch:', { joiningYear, repDeptCode });
             Alert.alert('No Advisor', 'Your class does not have an assigned Staff Advisor yet.');
             navigation.goBack();
           }
@@ -251,18 +253,7 @@ const StaffAdvisorScreen = () => {
     }
   };
 
-  const resolveDeptCode = (raw) => {
-    if (!raw) return 'UNKNOWN';
-    const s = raw.toString().toUpperCase().trim();
-    if (s.includes('INFORMATION TECHNOLOGY') || s === 'IT') return 'IT';
-    if (s.includes('COMPUTER SCIENCE') || s === 'CSE' || s === 'CS') return 'CSE';
-    if (s.includes('ELECTRONICS') || s === 'ECE') return 'ECE';
-    if (s.includes('MECHANICAL') || s === 'MECH') return 'MECH';
-    if (s.includes('CIVIL')) return 'CIVIL';
-    if (s.includes('ELECTRICAL') || s === 'EEE') return 'EEE';
-    if (s.includes('ARTIFICIAL INTELLIGENCE') || s === 'AIDS' || s === 'AI') return 'AIDS';
-    return s;
-  };
+
 
   const buildYearId = (rawYear) => {
     if (!rawYear) return null;
@@ -481,38 +472,49 @@ const StaffAdvisorScreen = () => {
     }
 
     // Resolve department code
-    const resolvedDept = resolveDeptCode(deptParam || advisorDept || userData?.departmentId || userData?.department);
-    const yearId = buildYearId(year) || `year_${year}`;
-
-    console.log('[StaffAdvisor] Subscribing to todos path:', { dept: resolvedDept, yearId });
-
-    // Subscribe to Tasks using the flat todos collection
-    const tasksQuery = query(
-      collection(db, 'todos'),
-      where('advisorId', '==', fId)
+    // Pass department Name if available to ensure UUIDs are resolved to Standard Codes (e.g. IT)
+    const deptName = userData?.departmentName || userData?.deptName || '';
+    const resolvedDept = resolveDeptCode(
+      deptParam || advisorDept || userData?.departmentId || userData?.department,
+      deptName
     );
+    const yearStr = (year || '').toString().replace('year_', '');
 
-    const unsubTasks = onSnapshot(tasksQuery, (snap) => {
+    console.log('[StaffAdvisor] Subscribing to todos:', { dept: resolvedDept, year: yearStr });
+
+    // Subscribe to Tasks using the new collection structure
+    const todoCollectionRef = getTodoCollectionRef(resolvedDept, yearStr);
+
+    if (!todoCollectionRef) {
+      console.error('[StaffAdvisor] Failed to create todo collection reference');
+      return () => { };
+    }
+
+    const unsubTasks = onSnapshot(todoCollectionRef, (snap) => {
       const tasksList = snap.docs.map(doc => ({
         id: doc.id,
         ...doc.data()
-      }));
-      tasksList.sort((a, b) => {
+      })).sort((a, b) => {
         const tA = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
         const tB = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
         return tB - tA;
       });
+      console.log(`[StaffAdvisor] Loaded ${tasksList.length} todos from todo/${resolvedDept}/${yearStr}`);
       setTasks(tasksList);
     }, (error) => {
       console.error('[StaffAdvisor] Tasks subscription error:', error);
     });
 
-    // Subscribe to Chat (Client-side sorting to avoid index)
-    const joiningYear = (year || '').toString().replace('year_', '');
+    // Subscribe to Chat (Shared by department and year)
+    // Using simple client-side filtering + composite query if index exists
+    // Fallback: Query by year only (since index might be missing for dept+year) and filter client-side if needed
+    // Best approach: Use department + year query. If index missing, it will error in console, but user can create it.
+
+    // Note: We use the resolvedDept logic to ensure all advisors of same dept see same chats
     const chatQuery = query(
       collection(db, 'staffAdvisorChats'),
-      where('facultyId', '==', fId),
-      where('advisorJoiningYear', '==', joiningYear)
+      where('department', '==', resolvedDept),
+      where('advisorJoiningYear', '==', yearStr)
     );
 
     const unsubChat = onSnapshot(chatQuery, (snap) => {
@@ -575,7 +577,7 @@ const StaffAdvisorScreen = () => {
       );
 
       await ensureYearDocument({
-        departmentId: resolveDeptCode(deptCode),
+        departmentId: resolveDeptCode(deptCode, deptName),
         yearId,
         advisorId: user.uid,
         advisorName: userData?.name || userData?.facultyName
@@ -587,7 +589,7 @@ const StaffAdvisorScreen = () => {
       setFacultyId(user.uid);
 
       autoConnectReps(joiningYear, deptCode);
-      setupRealtimeSubscriptions(user.uid, yearId, resolveDeptCode(deptCode));
+      setupRealtimeSubscriptions(user.uid, yearId, resolveDeptCode(deptCode, deptName));
 
       Alert.alert('Success', `You are now connected as Staff Advisor for the ${joiningYear} batch.`);
     } catch (error) {
@@ -605,37 +607,34 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const assignedRep = connectedReps?.[0];
-      const assignedRepId = assignedRep?.repId || assignedRep?.id || null;
+      const resolvedDept = resolveDeptCode(advisorDept || userData?.departmentId || userData?.department, userData?.departmentName || userData?.department || '');
+      const yearStr = advisorJoiningYear?.toString();
 
-      if (!assignedRepId) {
-        Alert.alert('Configuration Error', 'No Class Representative assigned for this advisor.');
+      if (!resolvedDept || !yearStr) {
+        Alert.alert('Configuration Error', 'Department or year information is missing.');
         return;
       }
 
-      // Use the flat todos collection
-      const resolvedDept = resolveDeptCode(advisorDept || userData?.departmentId || userData?.department);
-      const yearStr = advisorJoiningYear?.toString();
+      const todoCollectionRef = getTodoCollectionRef(resolvedDept, yearStr);
+      if (!todoCollectionRef) {
+        Alert.alert('Error', 'Failed to create todo collection reference.');
+        return;
+      }
 
-      console.log(`[StaffAdvisor] Task Creation Debug:`, {
-        title: newTaskTitle.trim(),
-        assignedRepId,
-        assignedDept: resolvedDept,
-        assignedYear: yearStr,
-        advisorId: auth.currentUser?.uid
-      });
+      // Build staff advisors array
+      const staffAdvisors = buildStaffAdvisorsArray(userData, auth.currentUser?.uid);
 
-      await addDoc(collection(db, 'todos'), {
+      console.log(`[StaffAdvisor] Creating task in collection: todo/${resolvedDept}/${yearStr}`);
+
+      await addDoc(todoCollectionRef, {
         title: newTaskTitle.trim(),
         subTasks: newSubTasks,
         status: 'pending',
-        lockedByAdvisor: false,
-        createdBy: auth.currentUser?.uid,
-        advisorId: auth.currentUser?.uid, // Filter for Faculty
-        assignedDept: resolvedDept, // Filter for Rep
-        assignedYear: yearStr, // Filter for Rep
-        assignedRepId: assignedRepId, // Filter for Rep
-        completedBy: null,
+        department: resolvedDept,
+        joiningYear: yearStr,
+        createdByFacultyId: auth.currentUser?.uid,
+        createdByFacultyName: userData?.name || userData?.facultyName || 'Staff Advisor',
+        staffAdvisors: staffAdvisors,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
@@ -644,9 +643,10 @@ const StaffAdvisorScreen = () => {
       setNewSubTasks([]);
       setSubTaskInput('');
       setShowAddTaskModal(false);
+      Alert.alert('Success', 'Task created successfully');
     } catch (error) {
       console.error('Error adding task:', error);
-      Alert.alert('Error', 'Failed to add task');
+      Alert.alert('Error', 'Failed to add task: ' + error.message);
     }
   };
 
@@ -677,7 +677,15 @@ const StaffAdvisorScreen = () => {
     }
 
     try {
-      const taskRef = doc(db, 'todos', editingTask.id);
+      const resolvedDept = resolveDeptCode(editingTask.department || advisorDept || userData?.departmentId, userData?.departmentName || userData?.department || '');
+      const yearStr = (editingTask.joiningYear || advisorJoiningYear)?.toString();
+
+      const taskRef = getTodoDocRef(resolvedDept, yearStr, editingTask.id);
+      if (!taskRef) {
+        Alert.alert('Error', 'Unable to determine collection for update');
+        return;
+      }
+
       await updateDoc(taskRef, {
         title: editTaskTitle.trim(),
         subTasks: newSubTasks,
@@ -691,7 +699,7 @@ const StaffAdvisorScreen = () => {
       Alert.alert('Success', 'Task updated successfully');
     } catch (error) {
       console.error('Error updating task:', error);
-      Alert.alert('Error', 'Failed to update task');
+      Alert.alert('Error', 'Failed to update task: ' + error.message);
     }
   };
 
@@ -700,19 +708,30 @@ const StaffAdvisorScreen = () => {
       Alert.alert('Permission Denied', 'Only Staff Advisors can delete tasks.');
       return;
     }
+
     Alert.alert(
       'Delete Task',
-      'Are you sure you want to delete this task?',
+      'This action will permanently delete this task for all students and staff advisors. This action cannot be undone.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           onPress: async () => {
             try {
-              await deleteDoc(doc(db, 'todos', task.id));
+              const resolvedDept = resolveDeptCode(task.department || advisorDept || userData?.departmentId, userData?.departmentName || userData?.department || '');
+              const yearStr = (task.joiningYear || advisorJoiningYear)?.toString();
+
+              const taskRef = getTodoDocRef(resolvedDept, yearStr, task.id);
+              if (!taskRef) {
+                Alert.alert('Error', 'Unable to determine collection for deletion');
+                return;
+              }
+
+              await deleteDoc(taskRef);
+              console.log(`[StaffAdvisor] Deleted task from todo/${resolvedDept}/${yearStr}`);
             } catch (error) {
               console.error('Error deleting task:', error);
-              Alert.alert('Error', 'Failed to delete task');
+              Alert.alert('Error', 'Failed to delete task: ' + error.message);
             }
           },
           style: 'destructive'
@@ -722,51 +741,85 @@ const StaffAdvisorScreen = () => {
   };
 
   const handleToggleTaskStatus = async (task) => {
+    // Permission check for Class Reps: Cannot untick if completed by faculty
+    if (userRole === 'rep' && task.status === 'completed' && task.completedBy === 'faculty') {
+      Alert.alert(
+        'Task Locked',
+        'This task has been marked as completed by your Staff Advisor and cannot be changed.'
+      );
+      return;
+    }
+
     try {
-      const taskRef = doc(db, 'todos', task.id);
+      const resolvedDept = resolveDeptCode(task.department || advisorDept || userData?.departmentId, userData?.departmentName || userData?.department || '');
+      const yearStr = (task.joiningYear || advisorJoiningYear)?.toString();
+
+      const taskRef = getTodoDocRef(resolvedDept, yearStr, task.id);
+      if (!taskRef) {
+        console.error('[StaffAdvisor] Unable to determine collection for toggle');
+        return;
+      }
+
       const newStatus = task.status === 'completed' ? 'pending' : 'completed';
 
-      // If marking as completed, also mark all subtasks as completed (optional but helpful)
-      const updatedSubTasks = task.subTasks ? task.subTasks.map(st => ({
-        ...st,
-        completed: newStatus === 'completed' ? true : st.completed
-      })) : [];
+      // Update all subtasks to match task status
+      const updatedSubTasks = task.subTasks
+        ? task.subTasks.map((st) => ({
+          ...st,
+          completed: newStatus === 'completed' ? true : st.completed,
+          completedBy: newStatus === 'completed'
+            ? (st.completedBy || userRole)
+            : (st.completedBy === 'faculty' && userRole === 'rep' ? 'faculty' : null)
+        }))
+        : [];
 
       await updateDoc(taskRef, {
         status: newStatus,
         subTasks: updatedSubTasks,
-        lockedByAdvisor: newStatus === 'completed',
-        completedBy: newStatus === 'completed' ? 'faculty' : null,
+        completedBy: newStatus === 'completed' ? userRole : null,
         completedAt: newStatus === 'completed' ? serverTimestamp() : null,
         updatedAt: serverTimestamp()
       });
     } catch (error) {
-      console.error('Error updating task status:', error);
+      console.error('Error toggling task:', error);
     }
   };
 
   const handleToggleSubTask = async (task, subTaskIndex) => {
+    const subTask = task.subTasks[subTaskIndex];
+
+    // Permission check for Class Reps: Cannot untick if subtask marked by faculty
+    if (userRole === 'rep' && subTask.completed && subTask.completedBy === 'faculty') {
+      Alert.alert(
+        'Item Locked',
+        'This item has been marked as completed by your Staff Advisor and cannot be changed.'
+      );
+      return;
+    }
+
     try {
-      const taskRef = doc(db, 'todos', task.id);
+      const resolvedDept = resolveDeptCode(task.department || advisorDept || userData?.departmentId);
+      const yearStr = (task.joiningYear || advisorJoiningYear)?.toString();
+
+      const taskRef = getTodoDocRef(resolvedDept, yearStr, task.id);
+      if (!taskRef) {
+        console.error('[StaffAdvisor] Unable to determine collection for subtask toggle');
+        return;
+      }
+
       const updatedSubTasks = [...(task.subTasks || [])];
+      const nextCompleted = !updatedSubTasks[subTaskIndex].completed;
+
       updatedSubTasks[subTaskIndex] = {
         ...updatedSubTasks[subTaskIndex],
-        completed: !updatedSubTasks[subTaskIndex].completed
+        completed: nextCompleted,
+        completedBy: nextCompleted ? userRole : null,
       };
 
-      // Check if all subtasks are now completed
-      const allCompleted = updatedSubTasks.every(st => st.completed);
-      const anyCompleted = updatedSubTasks.some(st => st.completed);
-
-      const updateData = {
+      await updateDoc(taskRef, {
         subTasks: updatedSubTasks,
         updatedAt: serverTimestamp()
-      };
-
-      // If all subtasks completed, maybe auto-complete the main task?
-      // For now, let's keep it manual but show progress.
-
-      await updateDoc(taskRef, updateData);
+      });
     } catch (error) {
       console.error('Error toggling subtask:', error);
     }
@@ -776,8 +829,14 @@ const StaffAdvisorScreen = () => {
     if (!inputMessage.trim()) return;
 
     try {
+      const resolvedDept = resolveDeptCode(
+        advisorDept || userData?.departmentId || userData?.department,
+        userData?.departmentName || userData?.deptName || ''
+      );
+
       await addDoc(collection(db, 'staffAdvisorChats'), {
-        facultyId: facultyId,
+        facultyId: facultyId, // Kept for reference of sender
+        department: resolvedDept, // Added for shared visibility
         advisorJoiningYear: advisorJoiningYear,
         sender: userRole,
         senderName: userData.name,
@@ -886,69 +945,99 @@ const StaffAdvisorScreen = () => {
       </View>
 
       <View style={styles.todoListContainer}>
-        <FlatList
-          data={tasks}
-          keyExtractor={item => item.id}
-          scrollEnabled={false}
-          renderItem={({ item }) => (
-            <View style={[styles.taskItemContainer, item.status === 'completed' && styles.taskItemCompleted]}>
-              <TouchableOpacity
-                style={styles.taskItem}
-                onPress={() => handleToggleTaskStatus(item)}
-              >
-                <View style={styles.taskCheckmark}>
-                  <Ionicons
-                    name={item.status === 'completed' ? 'checkmark-circle' : 'ellipse-outline'}
-                    size={26}
-                    color={item.status === 'completed' ? '#2ecc71' : '#bdc3c7'}
-                  />
-                </View>
-                <View style={styles.taskInfo}>
-                  <Text style={[styles.taskTitle, item.status === 'completed' && styles.taskTitleCompleted]}>
-                    {item.title}
-                  </Text>
-                  {/* Sub-tasks Section */}
-                  {item.subTasks && item.subTasks.length > 0 && (
-                    <View style={styles.subTasksList}>
-                      {item.subTasks.map((st, idx) => (
+        <ScrollView>
+          {tasks.length > 0 ? (
+            tasks.map((item) => (
+              <View key={item.id} style={[styles.taskItemContainer, item.status === 'completed' && styles.taskItemCompleted]}>
+                <TouchableOpacity
+                  style={styles.taskItem}
+                  onPress={() => handleToggleTaskStatus(item)}
+                >
+                  <View style={styles.taskCheckmark}>
+                    <Ionicons
+                      name={item.status === 'completed' ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={26}
+                      color={item.status === 'completed' ? '#2ecc71' : '#bdc3c7'}
+                      style={(userRole === 'rep' && item.status === 'completed' && item.completedBy === 'faculty') ? { opacity: 0.6 } : {}}
+                    />
+                  </View>
+                  <View style={styles.taskInfo}>
+                    <Text style={[
+                      styles.taskTitle,
+                      item.status === 'completed' && styles.taskTitleCompleted,
+                      (userRole === 'rep' && item.status === 'completed' && item.completedBy === 'faculty') && { color: '#95a5a6' }
+                    ]}>
+                      {item.title} {(userRole === 'rep' && item.status === 'completed' && item.completedBy === 'faculty') && <Ionicons name="lock-closed" size={14} color="#bdc3c7" />}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                {/* Sub-tasks Section - Outside main touch area */}
+                {item.subTasks && Array.isArray(item.subTasks) && item.subTasks.length > 0 && (
+                  <View style={styles.subTasksList}>
+                    {item.subTasks.map((st, idx) => (
+                      <View key={`${item.id}-st-${idx}`} style={styles.subTaskItemContainer}>
                         <TouchableOpacity
-                          key={idx}
                           style={styles.subTaskItem}
                           onPress={() => handleToggleSubTask(item, idx)}
                         >
+                          <View style={styles.subTaskHierarchy}>
+                            <Text style={styles.hierarchySymbol}>└─</Text>
+                          </View>
                           <Ionicons
                             name={st.completed ? 'checkmark-circle' : 'ellipse-outline'}
                             size={18}
-                            color={st.completed ? '#2ecc71' : '#bdc3c7'}
+                            color={st.completed ? '#2ecc71' : '#7f8c8d'}
+                            style={(userRole === 'rep' && st.completed && st.completedBy === 'faculty') ? { opacity: 0.6 } : {}}
                           />
-                          <Text style={[styles.subTaskText, st.completed && styles.taskTitleCompleted]}>
-                            {st.title}
-                          </Text>
+                          <View style={{ flex: 1, marginLeft: 10 }}>
+                            <Text style={[
+                              styles.subTaskText,
+                              st.completed && styles.taskTitleCompleted,
+                              (userRole === 'rep' && st.completed && st.completedBy === 'faculty') && { color: '#95a5a6' }
+                            ]}>
+                              {st.title} {(userRole === 'rep' && st.completed && st.completedBy === 'faculty') && <Ionicons name="lock-closed" size={12} color="#bdc3c7" />}
+                            </Text>
+                          </View>
                         </TouchableOpacity>
-                      ))}
-                    </View>
-                  )}
-                </View>
-              </TouchableOpacity>
-              {userRole === 'faculty' && (
-                <View style={styles.taskActions}>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => handleEditTask(item)}
-                  >
-                    <Ionicons name="create-outline" size={18} color="#3498db" />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => handleDeleteTask(item)}
-                  >
-                    <Ionicons name="trash-outline" size={18} color="#e74c3c" />
-                  </TouchableOpacity>
-                </View>
-              )}
+                        {userRole === 'faculty' && (
+                          <TouchableOpacity
+                            style={styles.subTaskDeleteButton}
+                            onPress={() => handleDeleteSubTask(item, idx)}
+                          >
+                            <Ionicons name="trash" size={16} color="#e74c3c" />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    ))}
+                  </View>
+                )}
+
+                {userRole === 'faculty' && (
+                  <View style={styles.taskActions}>
+                    <TouchableOpacity
+                      style={styles.actionButton}
+                      onPress={() => handleEditTask(item)}
+                    >
+                      <Ionicons name="create-outline" size={18} color="#3498db" />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.actionButton}
+                      onPress={() => handleDeleteTask(item)}
+                    >
+                      <Ionicons name="trash-outline" size={18} color="#e74c3c" />
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+            ))
+          ) : (
+            <View style={{ alignItems: 'center', marginTop: 50 }}>
+              <Ionicons name="clipboard-outline" size={48} color="#bdc3c7" />
+              <Text style={{ color: '#95a5a6', marginTop: 10 }}>No tasks found for this class.</Text>
             </View>
           )}
-        />
+        </ScrollView>
       </View>
     </View>
   );
@@ -1410,8 +1499,6 @@ const styles = StyleSheet.create({
     padding: 16,
   },
   taskItemContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
     backgroundColor: '#fff',
     padding: 16,
     borderRadius: 12,
@@ -1425,7 +1512,6 @@ const styles = StyleSheet.create({
     opacity: 0.6,
   },
   taskItem: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -1445,9 +1531,15 @@ const styles = StyleSheet.create({
   },
   taskActions: {
     flexDirection: 'row',
+    justifyContent: 'flex-end',
+    marginTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#f9f9f9',
+    paddingTop: 4,
   },
   actionButton: {
     padding: 8,
+    marginLeft: 4,
   },
   messageContainer: {
     marginBottom: 10,
@@ -1648,15 +1740,33 @@ const styles = StyleSheet.create({
     marginTop: 8,
     paddingLeft: 4,
   },
-  subTaskItem: {
+  subTaskItemContainer: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     paddingVertical: 4,
   },
-  subTaskText: {
+  subTaskItem: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  subTaskHierarchy: {
+    marginRight: 6,
+    marginLeft: 4,
+  },
+  hierarchySymbol: {
     fontSize: 14,
-    color: '#444',
-    marginLeft: 8,
+    color: '#bdc3c7',
+    fontWeight: '400',
+  },
+  subTaskText: {
+    fontSize: 13,
+    color: '#34495e',
+    fontWeight: '500',
+  },
+  subTaskDeleteButton: {
+    padding: 6,
   },
 });
 

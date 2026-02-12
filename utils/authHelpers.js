@@ -25,6 +25,7 @@ export const fetchUserRole = async (userId, userEmail = null) => {
         role = normalizeRole(userData.role);
         source = 'users';
         console.log(`Found user role in users collection: ${role}`);
+        return { role, source };
       }
     } catch (e) {
       console.warn('Error fetching from users collection:', e);
@@ -114,8 +115,8 @@ export const fetchUserRole = async (userId, userEmail = null) => {
 export const ensureUserRole = async ({ userId, expectedRole, userEmail = null }) => {
   const { role, source } = await fetchUserRole(userId, userEmail);
   const allowed = roleMatchesExpected(role, expectedRole);
-  
+
   console.log(`Role check - Expected: ${expectedRole}, Found: ${role}, Source: ${source}, Allowed: ${allowed}`);
-  
+
   return { allowed, role, source };
 };

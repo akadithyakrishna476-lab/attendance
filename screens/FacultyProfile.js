@@ -1,26 +1,24 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { sendPasswordResetEmail, signOut } from 'firebase/auth';
+import { signOut } from 'firebase/auth';
 import { doc, getDoc, updateDoc } from 'firebase/firestore';
-import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
-    ActivityIndicator,
-    Alert,
-    Image,
-    Keyboard,
-    KeyboardAvoidingView,
-    Modal,
-    Platform,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    TouchableWithoutFeedback,
-    View
+  ActivityIndicator,
+  Alert,
+  Image,
+  Keyboard,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  TouchableWithoutFeedback,
+  View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
@@ -32,8 +30,6 @@ const FacultyProfile = () => {
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [editingFields, setEditingFields] = useState({});
   const [saving, setSaving] = useState(false);
-  const [profileImageModalVisible, setProfileImageModalVisible] = useState(false);
-  const [uploading, setUploading] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -163,80 +159,7 @@ const FacultyProfile = () => {
     );
   };
 
-  const handleChangeProfileImage = () => {
-    Alert.alert(
-      'Change Profile Picture',
-      'How would you like to add a photo?',
-      [
-        {
-          text: 'Take Photo',
-          onPress: async () => {
-            const result = await ImagePicker.launchCameraAsync({
-              allowsEditing: true,
-              aspect: [1, 1],
-              quality: 0.8,
-            });
-            if (!result.cancelled && result.assets && result.assets[0]) {
-              uploadProfileImage(result.assets[0].uri);
-            }
-          },
-        },
-        {
-          text: 'Choose from Gallery',
-          onPress: async () => {
-            const result = await ImagePicker.launchImageLibraryAsync({
-              allowsEditing: true,
-              aspect: [1, 1],
-              quality: 0.8,
-            });
-            if (!result.cancelled && result.assets && result.assets[0]) {
-              uploadProfileImage(result.assets[0].uri);
-            }
-          },
-        },
-        { text: 'Cancel', style: 'cancel' },
-      ]
-    );
-  };
 
-  const uploadProfileImage = async (imageUri) => {
-    try {
-      setUploading(true);
-      const user = auth.currentUser;
-      if (!user) return;
-
-      // Fetch image as blob
-      const response = await fetch(imageUri);
-      const blob = await response.blob();
-
-      // Upload to Firebase Storage
-      const storage = getStorage();
-      const storageRef = ref(storage, `faculty-profiles/${user.uid}/profile-picture`);
-      
-      await uploadBytes(storageRef, blob);
-      const downloadURL = await getDownloadURL(storageRef);
-
-      // Update Firestore with image URL
-      const docRef = doc(db, 'faculty', user.uid);
-      await updateDoc(docRef, {
-        profileImage: downloadURL,
-      });
-
-      // Update local state
-      setProfile(prev => ({
-        ...prev,
-        profileImage: downloadURL,
-      }));
-
-      setProfileImageModalVisible(false);
-      Alert.alert('Success', 'Profile picture updated successfully.');
-    } catch (e) {
-      console.warn('Failed to upload profile image', e);
-      Alert.alert('Error', 'Failed to upload profile picture.');
-    } finally {
-      setUploading(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -251,34 +174,23 @@ const FacultyProfile = () => {
       {/* Header with Edit Icon */}
       <View style={styles.headerContainer}>
         <View style={styles.header}>
-          <TouchableOpacity 
-            style={styles.profileImageWrapper}
-            onPress={handleChangeProfileImage}
-            activeOpacity={0.7}
-          >
+          <View style={styles.profileImageWrapper}>
             {profile.profileImage ? (
-              <Image 
-                source={{ uri: profile.profileImage }} 
+              <Image
+                source={{ uri: profile.profileImage }}
                 style={styles.profileImage}
               />
             ) : (
               <Ionicons name="person-circle" size={64} color="#2c3e50" />
             )}
-            <View style={styles.cameraIconBadge}>
-              {uploading ? (
-                <ActivityIndicator size="small" color="#ffffff" />
-              ) : (
-                <Ionicons name="camera" size={14} color="#ffffff" />
-              )}
-            </View>
-          </TouchableOpacity>
+          </View>
           <View style={styles.headerText}>
             <Text style={styles.name}>{profile.name || profile.displayName || ''}</Text>
             <Text style={styles.sub}>{profile.designation || profile.department || ''}</Text>
           </View>
         </View>
-        <TouchableOpacity 
-          style={styles.editIconBtn} 
+        <TouchableOpacity
+          style={styles.editIconBtn}
           onPress={handleEditProfile}
           activeOpacity={0.7}
         >
@@ -306,16 +218,16 @@ const FacultyProfile = () => {
 
       {/* Action Buttons */}
       <View style={styles.actions}>
-        <TouchableOpacity 
-          style={styles.actionBtn} 
+        <TouchableOpacity
+          style={styles.actionBtn}
           onPress={handleChangePassword}
           activeOpacity={0.7}
         >
           <Text style={styles.actionText}>Change Password</Text>
         </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={styles.logoutBtn} 
+
+        <TouchableOpacity
+          style={styles.logoutBtn}
           onPress={handleLogout}
           activeOpacity={0.7}
         >
@@ -330,21 +242,21 @@ const FacultyProfile = () => {
         animationType="slide"
         onRequestClose={() => !saving && setEditModalVisible(false)}
       >
-        <KeyboardAvoidingView 
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'} 
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalContainer}
         >
           <TouchableWithoutFeedback onPress={Keyboard.dismiss}>
             <View style={styles.modalContent}>
               <View style={styles.modalHeader}>
-                <TouchableOpacity 
+                <TouchableOpacity
                   onPress={() => !saving && setEditModalVisible(false)}
                   disabled={saving}
                 >
                   <Text style={styles.modalCloseText}>Cancel</Text>
                 </TouchableOpacity>
                 <Text style={styles.modalTitle}>Edit Profile</Text>
-                <TouchableOpacity 
+                <TouchableOpacity
                   onPress={handleSaveProfile}
                   disabled={saving}
                 >
@@ -356,7 +268,7 @@ const FacultyProfile = () => {
                 </TouchableOpacity>
               </View>
 
-              <ScrollView 
+              <ScrollView
                 style={styles.modalForm}
                 keyboardShouldPersistTaps="handled"
                 showsVerticalScrollIndicator={false}
@@ -424,7 +336,7 @@ const FacultyProfile = () => {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#f8f9fa', padding: 16 },
-  
+
   // Header Styles
   headerContainer: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 20 },
   header: { flexDirection: 'row', alignItems: 'center', flex: 1 },
@@ -434,29 +346,17 @@ const styles = StyleSheet.create({
   editIconBtn: { padding: 8, marginRight: -8 },
   profileImageWrapper: { position: 'relative' },
   profileImage: { width: 64, height: 64, borderRadius: 32, backgroundColor: '#e0e0e0' },
-  cameraIconBadge: { 
-    position: 'absolute', 
-    bottom: 0, 
-    right: 0, 
-    width: 28, 
-    height: 28, 
-    borderRadius: 14, 
-    backgroundColor: '#27ae60', 
-    alignItems: 'center', 
-    justifyContent: 'center',
-    borderWidth: 2,
-    borderColor: '#ffffff',
-  },
+
 
   // Card Styles
-  card: { 
-    backgroundColor: '#fff', 
-    borderRadius: 12, 
-    padding: 16, 
-    shadowColor: '#000', 
-    shadowOffset: { width: 0, height: 1 }, 
-    shadowOpacity: 0.06, 
-    shadowRadius: 6, 
+  card: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    padding: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.06,
+    shadowRadius: 6,
     elevation: 2,
     marginBottom: 20,
   },
@@ -465,18 +365,18 @@ const styles = StyleSheet.create({
 
   // Action Buttons
   actions: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 },
-  actionBtn: { 
-    flex: 1, 
-    paddingVertical: 12, 
-    borderRadius: 10, 
-    backgroundColor: '#ffffff', 
-    alignItems: 'center', 
-    marginRight: 8, 
-    borderWidth: 1, 
-    borderColor: '#eef1f4' 
+  actionBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    marginRight: 8,
+    borderWidth: 1,
+    borderColor: '#eef1f4'
   },
   actionText: { color: '#2c3e50', fontWeight: '600', fontSize: 14 },
-  logoutBtn: { 
+  logoutBtn: {
     width: 48,
     height: 48,
     borderRadius: 10,
@@ -490,11 +390,11 @@ const styles = StyleSheet.create({
   // Modal Styles
   modalContainer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)' },
   modalContent: { flex: 1, backgroundColor: '#f8f9fa', marginTop: 40, borderTopLeftRadius: 20, borderTopRightRadius: 20 },
-  modalHeader: { 
-    flexDirection: 'row', 
-    justifyContent: 'space-between', 
-    alignItems: 'center', 
-    paddingVertical: 16, 
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 16,
     paddingHorizontal: 16,
     borderBottomWidth: 1,
     borderBottomColor: '#eef1f4',
@@ -503,7 +403,7 @@ const styles = StyleSheet.create({
   modalCloseText: { fontSize: 14, color: '#3498db', fontWeight: '600' },
   modalSaveText: { fontSize: 14, color: '#27ae60', fontWeight: '600' },
   modalForm: { padding: 16, flex: 1 },
-  
+
   // Form Styles
   formGroup: { marginBottom: 16 },
   formLabel: { fontSize: 13, fontWeight: '600', color: '#2c3e50', marginBottom: 8 },

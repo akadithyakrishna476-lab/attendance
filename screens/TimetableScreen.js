@@ -1,5 +1,4 @@
 ﻿import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Picker } from '@react-native-picker/picker';
 import { useFocusEffect } from '@react-navigation/native';
 import { useNavigation } from 'expo-router';
@@ -22,10 +21,8 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { scheduleFacultyNotifications } from '../utils/facultyNotificationService';
 import {
-  cancelAllScheduledNotificationsAsync,
-  requestPermissionsAsync,
-  scheduleNotificationAsync,
   setupNotificationHandler
 } from '../utils/notificationHelper';
 
@@ -53,6 +50,33 @@ const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const getResponsiveFontSize = (size) => {
   const scale = SCREEN_WIDTH / 375; // based on standard mobile width
   return Math.round(size * scale);
+};
+
+/**
+ * Robustly converts a time string (e.g., "9:30", "10:30", "1:30") into total minutes from midnight.
+ * Handles both 12h and 24h formats reasonably for sorting and range checks.
+ */
+const parseTimeToMinutes = (timeStr) => {
+  if (!timeStr) return 0;
+  try {
+    const cleanStr = timeStr.toString().trim().toUpperCase();
+    const [time, modifier] = cleanStr.split(/\s+/);
+    let [hours, minutes] = time.split(':').map(Number);
+
+    if (isNaN(hours)) return 0;
+    if (isNaN(minutes)) minutes = 0;
+
+    // Simple 12h handling if AM/PM is explicitly present
+    if (modifier === 'PM' && hours < 12) hours += 12;
+    if (modifier === 'AM' && hours === 12) hours = 0;
+
+    // Heuristic: If hours are small (1-7) and no modifier, assume PM (e.g. 1:30 -> 13:30)
+    if (!modifier && hours >= 1 && hours <= 7) hours += 12;
+
+    return (hours * 60) + minutes;
+  } catch (e) {
+    return 0;
+  }
 };
 
 // --- Year 1 Slots (Starts at 8:30) ---
@@ -163,7 +187,13 @@ const TimetableScreen = () => {
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [statusOptions] = useState(['Faculty Arrived', 'Faculty Not Arrived']);
   const [todayDateStr, setTodayDateStr] = useState('');
-  const [localRepEntries, setLocalRepEntries] = useState({}); // Rep-only local entries
+  const [currentTimeMinutes, setCurrentTimeMinutes] = useState(() => {
+    const now = new Date();
+    return (now.getHours() * 60) + now.getMinutes();
+  });
+  const [currentDayName, setCurrentDayName] = useState(() =>
+    ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()]
+  );
 
   useEffect(() => {
     const now = new Date();
@@ -171,6 +201,16 @@ const TimetableScreen = () => {
     const m = String(now.getMonth() + 1).padStart(2, '0');
     const d = String(now.getDate()).padStart(2, '0');
     setTodayDateStr(`${y}-${m}-${d}`);
+    setCurrentDayName(DAYS[now.getDay()]);
+
+    // Keep clock updated for real-time badge visibility
+    const timer = setInterval(() => {
+      const d = new Date();
+      setCurrentTimeMinutes((d.getHours() * 60) + d.getMinutes());
+      setCurrentDayName(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d.getDay()]);
+    }, 30000);
+
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -195,13 +235,6 @@ const TimetableScreen = () => {
     };
   }, []);
 
-  // Watch localRepEntries changes and merge with timetable
-  useEffect(() => {
-    if (userRole === 'cr' && Object.keys(localRepEntries).length > 0) {
-      // Merge local entries with existing timetable (global overrides local)
-      setTimetable(prev => ({ ...localRepEntries, ...prev }));
-    }
-  }, [localRepEntries, userRole]);
 
   useEffect(() => {
     console.log(`[Timetable] editClass changed to: "${editClass}", Type: ${typeof editClass}`);
@@ -274,67 +307,60 @@ const TimetableScreen = () => {
   // TODO: Remove after confirming no AsyncStorage data needs to be migrated
   // ============================================
 
-  const getLocalStorageKey = (uid) => `rep_local_timetable_${uid}`;
 
-  const loadLocalRepEntries = async () => {
+  // ============================================
+  // Daily Status Cleanup Function
+  // ============================================
+  // Automatically clears Rep-entered faculty status from previous days
+  // This ensures that Busy/Free status doesn't persist beyond the day
+  const cleanupOldStatuses = async (department, years, todayDate) => {
     try {
-      const uid = auth.currentUser?.uid;
-      if (!uid || userRole !== 'cr') return;
+      console.log(`[Cleanup] Starting daily status cleanup for ${department}, Date: ${todayDate}`);
 
-      const key = getLocalStorageKey(uid);
-      const storedData = await AsyncStorage.getItem(key);
+      let cleanupCount = 0;
 
-      if (storedData) {
-        const entries = JSON.parse(storedData);
-        setLocalRepEntries(entries);
-        console.log('[Timetable] Loaded local Rep entries:', Object.keys(entries).length);
+      for (const year of years) {
+        for (const day of DAYS) {
+          try {
+            const slotsRef = collection(db, 'timetable', department, year, day, 'slots');
+            const snapshot = await getDocs(slotsRef);
+
+            for (const docSnap of snapshot.docs) {
+              const data = docSnap.data();
+
+              // Check if this slot has status data from a previous day
+              if (data.statusDate && data.statusDate !== todayDate) {
+                console.log(`[Cleanup] Clearing old status from ${year}/${day}/${docSnap.id} (Date: ${data.statusDate})`);
+
+                // Clear only the status fields, keep the timetable entry intact
+                const slotDocRef = doc(db, 'timetable', department, year, day, 'slots', docSnap.id);
+                await setDoc(slotDocRef, {
+                  facultyArrivalStatus: null,
+                  classStatus: null,
+                  statusDate: null,
+                  statusMarkedAt: null,
+                  statusMarkedBy: null,
+                  date: null
+                }, { merge: true });
+
+                cleanupCount++;
+              }
+            }
+          } catch (dayError) {
+            // Silent fail for individual days (might not exist)
+            console.log(`[Cleanup] Skipping ${year}/${day} - ${dayError.message}`);
+          }
+        }
+      }
+
+      if (cleanupCount > 0) {
+        console.log(`[Cleanup] ✅ Cleaned up ${cleanupCount} old status entries`);
       } else {
-        setLocalRepEntries({});
+        console.log(`[Cleanup] ✅ No old statuses found - all clean!`);
       }
     } catch (error) {
-      console.error('[Timetable] Error loading local Rep entries:', error);
-      setLocalRepEntries({});
-    }
-  };
-
-  const saveLocalRepEntry = async (slotKey, entryData) => {
-    try {
-      const uid = auth.currentUser?.uid;
-      if (!uid) throw new Error('User not authenticated');
-
-      const key = getLocalStorageKey(uid);
-      const storedData = await AsyncStorage.getItem(key);
-      const entries = storedData ? JSON.parse(storedData) : {};
-
-      // Mark as local entry
-      entries[slotKey] = { ...entryData, isLocal: true };
-
-      await AsyncStorage.setItem(key, JSON.stringify(entries));
-      setLocalRepEntries(entries);
-      console.log('[Timetable] Saved local Rep entry:', slotKey);
-    } catch (error) {
-      console.error('[Timetable] Error saving local Rep entry:', error);
-      throw error;
-    }
-  };
-
-  const deleteLocalRepEntry = async (slotKey) => {
-    try {
-      const uid = auth.currentUser?.uid;
-      if (!uid) throw new Error('User not authenticated');
-
-      const key = getLocalStorageKey(uid);
-      const storedData = await AsyncStorage.getItem(key);
-      const entries = storedData ? JSON.parse(storedData) : {};
-
-      delete entries[slotKey];
-
-      await AsyncStorage.setItem(key, JSON.stringify(entries));
-      setLocalRepEntries(entries);
-      console.log('[Timetable] Deleted local Rep entry:', slotKey);
-    } catch (error) {
-      console.error('[Timetable] Error deleting local Rep entry:', error);
-      throw error;
+      console.error('[Cleanup] ❌ Error during status cleanup:', error);
+      // Don't throw - cleanup failure shouldn't block app loading
     }
   };
 
@@ -471,62 +497,17 @@ const TimetableScreen = () => {
     }
   };
 
-  const scheduleNotifications = async (timetableData) => {
-    try {
-      await cancelAllScheduledNotificationsAsync();
-      const { status } = await requestPermissionsAsync();
-      if (status !== 'granted') return;
-
-      const weeksToSchedule = 4;
-      Object.values(timetableData).forEach(entry => {
-        if (entry.facultyId === auth.currentUser.uid && entry.isPrimary) {
-          const dayIndex = DAYS.indexOf(entry.day);
-          if (dayIndex === -1) return;
-
-          const startTimeVal = entry.startTime;
-          if (!startTimeVal) return;
-
-          const [hours, minutes] = startTimeVal.split(':').map(Number);
-
-          for (let week = 0; week < weeksToSchedule; week++) {
-            const now = new Date();
-            let daysToAdd = (dayIndex + 1) - now.getDay();
-            if (daysToAdd <= 0) daysToAdd += 7;
-            daysToAdd += (week * 7);
-
-            const targetDate = new Date();
-            targetDate.setDate(now.getDate() + daysToAdd);
-            targetDate.setHours(hours, minutes - 5, 0, 0);
-
-            if (targetDate > now) {
-              const triggerSeconds = Math.floor((targetDate.getTime() - Date.now()) / 1000);
-              if (triggerSeconds > 0) {
-                scheduleNotificationAsync({
-                  content: {
-                    title: 'Upcoming Class',
-                    body: `You have ${entry.subjectName} in Class ${entry.year} starting at ${startTimeVal}`,
-                    data: { ...entry },
-                  },
-                  trigger: {
-                    type: 'timeInterval',
-                    seconds: triggerSeconds,
-                    repeats: false,
-                  },
-                });
-              }
-            }
-          }
-        }
-      });
-    } catch (error) {
-      console.error('Error scheduling notifications:', error);
-    }
-  };
+  // scheduleNotifications is now handled centrally by facultyNotificationService
 
   const loadFullTimetable = (department, years, role, uid, collegeId) => {
     try {
       listenersRef.current.forEach(unsub => unsub());
       listenersRef.current = [];
+
+      // Run daily cleanup to remove old status entries
+      if (todayDateStr && department && years && years.length > 0) {
+        cleanupOldStatuses(department, years, todayDateStr);
+      }
 
       if (role === 'faculty') {
         const slotsGroupRef = collectionGroup(db, 'slots');
@@ -590,10 +571,18 @@ const TimetableScreen = () => {
             const slotsColRef = collection(db, 'timetable', department, year, day, 'slots');
             const unsubGlobal = onSnapshot(slotsColRef, (snapshot) => {
               console.log(`[Timetable] ?? Snapshot received for ${queryPath} - Found ${snapshot.docs.length} slots`);
+
+              // CRITICAL: Filter out existing keys for THIS day to handle deletions correctly
+              // Otherwise, old mutated streams.global keys persist ghost entries
+              Object.keys(streams.global).forEach(key => {
+                if (key.startsWith(`${day}-`)) {
+                  delete streams.global[key];
+                }
+              });
+
               snapshot.docs.forEach(doc => {
                 const slotId = doc.id;
                 const data = doc.data();
-                console.log(`[Timetable] ? Slot: ${day}-${slotId} | Subject: "${data.subjectName}" | Faculty: "${data.facultyName}"`);
                 streams.global[`${day}-${slotId}`] = {
                   ...data,
                   day,
@@ -771,6 +760,20 @@ const TimetableScreen = () => {
       let statusMarkedBy = null;
 
       if (editStatus) { // If a status is selected in the Edit Modal
+        // --- Hour-Based Restriction for CR ---
+        if (userRole === 'cr') {
+          const now = new Date();
+          const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+          const slotStartMinutes = parseTimeToMinutes(selectedSlot.timeSlot.startTime);
+          const slotEndMinutes = parseTimeToMinutes(selectedSlot.timeSlot.endTime);
+
+          if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
+            setLoading(false);
+            Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
+            return;
+          }
+        }
+
         statusDate = todayDateStr;
         statusMarkedAt = new Date().toISOString();
         statusMarkedBy = auth.currentUser.uid;
@@ -857,7 +860,9 @@ const TimetableScreen = () => {
 
       // Sync local state temporarily if needed, though onSnapshot will catch it
       if (userRole === 'faculty') {
-        scheduleNotifications({ ...timetable, [selectedSlot.key]: firestoreSlotData });
+        const updatedTimetable = { ...timetable, [selectedSlot.key]: firestoreSlotData };
+        setTimetable(updatedTimetable);
+        scheduleFacultyNotifications(updatedTimetable, auth.currentUser.uid);
       }
     } catch (error) {
       console.error('? Error saving slot:', error);
@@ -947,6 +952,20 @@ const TimetableScreen = () => {
 
       // TOGGLE LOGIC: If clicking the same status, set everything to null
       if (currentArrivalValue === clickedArrivalValue) {
+        // --- Hour-Based Restriction for CR ---
+        if (userRole === 'cr') {
+          const now = new Date();
+          const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+          const slotStartMinutes = parseTimeToMinutes(timeSlot.startTime);
+          const slotEndMinutes = parseTimeToMinutes(timeSlot.endTime);
+
+          if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
+            setLoading(false);
+            Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
+            return;
+          }
+        }
+
         await setDoc(docRef, {
           facultyArrivalStatus: null,
           classStatus: null,
@@ -965,6 +984,20 @@ const TimetableScreen = () => {
       // Normal Selection Logic
       let arrivalStatus = 'ARRIVED';
       let computedClassStatus = 'BUSY';
+
+      // --- Hour-Based Restriction for CR ---
+      if (userRole === 'cr') {
+        const now = new Date();
+        const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+        const slotStartMinutes = parseTimeToMinutes(timeSlot.startTime);
+        const slotEndMinutes = parseTimeToMinutes(timeSlot.endTime);
+
+        if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
+          setLoading(false);
+          Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
+          return;
+        }
+      }
 
       if (status === 'Faculty Arrived') {
         arrivalStatus = 'ARRIVED';
@@ -1065,22 +1098,31 @@ const TimetableScreen = () => {
                           {classData.facultyName}
                         </Text>
                       )}
-                      {classData?.classStatus && (
-                        <View style={[
-                          styles.statusBadge,
-                          {
-                            backgroundColor: (classData.classStatus === 'BUSY' || classData.classStatus === 'Faculty Arrived') ? '#10B981' :
-                              (classData.classStatus === 'FREE' || classData.classStatus === 'Faculty Not Arrived') ? '#EF4444' :
-                                (classData.classStatus === 'LATE' || classData.classStatus === 'Late') ? '#F1C40F' : '#8B5CF6'
-                          }
-                        ]}>
-                          <Text style={styles.statusBadgeText}>
-                            {classData.classStatus === 'BUSY' ? 'BUSY' :
-                              classData.classStatus === 'FREE' ? 'FREE' :
-                                classData.classStatus}
-                          </Text>
-                        </View>
-                      )}
+                      {(() => {
+                        const isCurrentHour = currentTimeMinutes >= parseTimeToMinutes(slot.startTime) &&
+                          currentTimeMinutes <= parseTimeToMinutes(slot.endTime);
+                        const isToday = day === currentDayName;
+
+                        if (classData?.classStatus && classData?.statusDate === todayDateStr && isCurrentHour && isToday) {
+                          return (
+                            <View style={[
+                              styles.statusBadge,
+                              {
+                                backgroundColor: (classData.classStatus === 'BUSY' || classData.classStatus === 'Faculty Arrived') ? '#10B981' :
+                                  (classData.classStatus === 'FREE' || classData.classStatus === 'Faculty Not Arrived') ? '#EF4444' :
+                                    (classData.classStatus === 'LATE' || classData.classStatus === 'Late') ? '#F1C40F' : '#8B5CF6'
+                              }
+                            ]}>
+                              <Text style={styles.statusBadgeText}>
+                                {classData.facultyArrivalStatus === 'ARRIVED' ? 'ARRIVED' :
+                                  classData.facultyArrivalStatus === 'NOT_ARRIVED' ? 'NOT ARRIVED' :
+                                    classData.classStatus}
+                              </Text>
+                            </View>
+                          );
+                        }
+                        return null;
+                      })()}
                     </>
                   )}
                 </>
@@ -1230,18 +1272,32 @@ const TimetableScreen = () => {
                   (status === 'Faculty Not Arrived' && selectedSlot?.entry?.classStatus === 'FREE') ||
                   (status === 'Late' && selectedSlot?.entry?.classStatus === 'LATE') ||
                   (selectedSlot?.entry?.classStatus === status);
+
+                // Time restriction check for UI state
+                let isTimeValid = true;
+                if (userRole === 'cr' && selectedSlot?.timeSlot) {
+                  const now = new Date();
+                  const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+                  const slotStartMinutes = parseTimeToMinutes(selectedSlot.timeSlot.startTime);
+                  const slotEndMinutes = parseTimeToMinutes(selectedSlot.timeSlot.endTime);
+                  isTimeValid = currentMinutes >= slotStartMinutes && currentMinutes <= slotEndMinutes;
+                }
+
                 return (
                   <TouchableOpacity
                     key={status}
+                    disabled={userRole === 'cr' && !isTimeValid}
                     style={[
                       styles.statusOptionButton,
-                      isActive && styles.statusOptionButtonSelected
+                      isActive && styles.statusOptionButtonSelected,
+                      (userRole === 'cr' && !isTimeValid) && styles.statusOptionButtonDisabled
                     ]}
                     onPress={() => handleSaveStatus(status)}
                   >
                     <Text style={[
                       styles.statusOptionText,
-                      isActive && styles.statusOptionTextSelected
+                      isActive && styles.statusOptionTextSelected,
+                      (userRole === 'cr' && !isTimeValid) && { color: '#bdc3c7' }
                     ]}>{status}</Text>
                     {isActive && (
                       <Ionicons name="checkmark-circle" size={20} color="#2563EB" />
@@ -1250,6 +1306,24 @@ const TimetableScreen = () => {
                 );
               })}
             </View>
+
+            {userRole === 'cr' && selectedSlot?.timeSlot && (() => {
+              const now = new Date();
+              const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+              const slotStartMinutes = parseTimeToMinutes(selectedSlot.timeSlot.startTime);
+              const slotEndMinutes = parseTimeToMinutes(selectedSlot.timeSlot.endTime);
+              const isTimeValid = currentMinutes >= slotStartMinutes && currentMinutes <= slotEndMinutes;
+
+              if (!isTimeValid) {
+                return (
+                  <View style={styles.timeWarningContainer}>
+                    <Ionicons name="alert-circle-outline" size={16} color="#e67e22" />
+                    <Text style={styles.timeWarningText}>You can mark status only during the scheduled class time.</Text>
+                  </View>
+                );
+              }
+              return null;
+            })()}
           </View>
         </View>
       </Modal>
@@ -1392,34 +1466,68 @@ const TimetableScreen = () => {
                 <View style={{ marginBottom: 20 }}>
                   <Text style={styles.inputLabel}>Faculty Status (Optional)</Text>
                   <View style={styles.statusOptionsContainer}>
-                    <TouchableOpacity
-                      style={[
-                        styles.statusOptionButton,
-                        (editStatus === 'ARRIVED' || editStatus === 'BUSY') && styles.statusOptionButtonSelected
-                      ]}
-                      onPress={() => setEditStatus(prev => (prev === 'ARRIVED' || prev === 'BUSY') ? null : 'ARRIVED')}
-                    >
-                      <Text style={[
-                        styles.statusOptionText,
-                        (editStatus === 'ARRIVED' || editStatus === 'BUSY') && styles.statusOptionTextSelected
-                      ]}>Faculty Arrived</Text>
-                      {(editStatus === 'ARRIVED' || editStatus === 'BUSY') && <Ionicons name="checkmark-circle" size={20} color="#2563EB" />}
-                    </TouchableOpacity>
+                    {(() => {
+                      const now = new Date();
+                      const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+                      const slotStartMinutes = parseTimeToMinutes(selectedSlot?.timeSlot?.startTime);
+                      const slotEndMinutes = parseTimeToMinutes(selectedSlot?.timeSlot?.endTime);
+                      const isTimeValid = currentMinutes >= slotStartMinutes && currentMinutes <= slotEndMinutes;
 
-                    <TouchableOpacity
-                      style={[
-                        styles.statusOptionButton,
-                        (editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && styles.statusOptionButtonSelected
-                      ]}
-                      onPress={() => setEditStatus(prev => (prev === 'NOT_ARRIVED' || prev === 'FREE') ? null : 'NOT_ARRIVED')}
-                    >
-                      <Text style={[
-                        styles.statusOptionText,
-                        (editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && styles.statusOptionTextSelected
-                      ]}>Faculty Not Arrived</Text>
-                      {(editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && <Ionicons name="checkmark-circle" size={20} color="#2563EB" />}
-                    </TouchableOpacity>
+                      return (
+                        <>
+                          <TouchableOpacity
+                            disabled={!isTimeValid}
+                            style={[
+                              styles.statusOptionButton,
+                              (editStatus === 'ARRIVED' || editStatus === 'BUSY') && styles.statusOptionButtonSelected,
+                              !isTimeValid && styles.statusOptionButtonDisabled
+                            ]}
+                            onPress={() => setEditStatus(prev => (prev === 'ARRIVED' || prev === 'BUSY') ? null : 'ARRIVED')}
+                          >
+                            <Text style={[
+                              styles.statusOptionText,
+                              (editStatus === 'ARRIVED' || editStatus === 'BUSY') && styles.statusOptionTextSelected,
+                              !isTimeValid && { color: '#bdc3c7' }
+                            ]}>Faculty Arrived</Text>
+                            {(editStatus === 'ARRIVED' || editStatus === 'BUSY') && <Ionicons name="checkmark-circle" size={20} color="#2563EB" />}
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            disabled={!isTimeValid}
+                            style={[
+                              styles.statusOptionButton,
+                              (editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && styles.statusOptionButtonSelected,
+                              !isTimeValid && styles.statusOptionButtonDisabled
+                            ]}
+                            onPress={() => setEditStatus(prev => (prev === 'NOT_ARRIVED' || prev === 'FREE') ? null : 'NOT_ARRIVED')}
+                          >
+                            <Text style={[
+                              styles.statusOptionText,
+                              (editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && styles.statusOptionTextSelected,
+                              !isTimeValid && { color: '#bdc3c7' }
+                            ]}>Faculty Not Arrived</Text>
+                            {(editStatus === 'NOT_ARRIVED' || editStatus === 'FREE') && <Ionicons name="checkmark-circle" size={20} color="#2563EB" />}
+                          </TouchableOpacity>
+                        </>
+                      );
+                    })()}
                   </View>
+                  {(() => {
+                    const now = new Date();
+                    const currentMinutes = (now.getHours() * 60) + now.getMinutes();
+                    const slotStartMinutes = parseTimeToMinutes(selectedSlot?.timeSlot?.startTime);
+                    const slotEndMinutes = parseTimeToMinutes(selectedSlot?.timeSlot?.endTime);
+                    const isTimeValid = currentMinutes >= slotStartMinutes && currentMinutes <= slotEndMinutes;
+                    if (!isTimeValid) {
+                      return (
+                        <View style={styles.timeWarningContainer}>
+                          <Ionicons name="alert-circle-outline" size={16} color="#e67e22" />
+                          <Text style={styles.timeWarningText}>You can mark status only during the scheduled class time.</Text>
+                        </View>
+                      );
+                    }
+                    return null;
+                  })()}
                 </View>
               )}
 
@@ -1831,16 +1939,18 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   statusBadge: {
-    marginTop: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
+    marginTop: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 20,
+    alignSelf: 'center',
   },
   statusBadgeText: {
-    fontSize: 8,
+    fontSize: getResponsiveFontSize(8),
     color: '#FFFFFF',
-    fontWeight: '800',
+    fontWeight: '900',
     textAlign: 'center',
+    letterSpacing: 0.3,
   },
   statusInfo: {
     backgroundColor: '#F8FAFC',
@@ -1899,6 +2009,28 @@ const styles = StyleSheet.create({
     color: '#1E40AF',
     textAlign: 'center',
     fontWeight: '600',
+  },
+  statusOptionButtonDisabled: {
+    opacity: 0.5,
+    backgroundColor: '#F1F5F9',
+    borderColor: '#E2E8F0',
+  },
+  timeWarningContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FFF7ED',
+    padding: 12,
+    borderRadius: 12,
+    marginTop: 16,
+    borderWidth: 1,
+    borderColor: '#FFEDD5',
+  },
+  timeWarningText: {
+    fontSize: 12,
+    color: '#9A3412',
+    fontWeight: '600',
+    flex: 1,
   },
 });
 

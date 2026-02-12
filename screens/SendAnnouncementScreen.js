@@ -3,8 +3,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
   addDoc,
-  arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   onSnapshot,
@@ -103,7 +103,8 @@ const SendAnnouncementScreen = () => {
         setDisplayName(name);
 
         // Load CR year if applicable
-        if (role === 'class_representative' || role === 'representative' || role === 'cr') {
+        const roleNormalized = normalizeRole(role);
+        if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
           const storedCRData = await AsyncStorage.getItem('crData');
           if (storedCRData) {
             const data = JSON.parse(storedCRData);
@@ -161,6 +162,61 @@ const SendAnnouncementScreen = () => {
     return () => unsubscribe();
   }, [userRole, loading]);
 
+  // AUTO-CLEAR: When a Rep views this history, mark corresponding notifications as read
+  useEffect(() => {
+    if (loading || !userRole) return;
+
+    const normalizeRole = (v) => (v || '').toString().toLowerCase().trim();
+    const normalizeYear = (v) => String(v || '').replace('_', '').replace('year', '').trim();
+    const getCanonicalRole = (r) => {
+      const val = normalizeRole(r);
+      if (['class_representative', 'representative', 'cr', 'rep', 'class representative'].includes(val)) return 'rep';
+      return val;
+    };
+
+    const roleCanonical = getCanonicalRole(userRole);
+    if (roleCanonical !== 'rep') return;
+
+    const userYearStr = normalizeYear(crYear);
+    const q = query(
+      collection(db, 'notifications'),
+      where('read', '==', false),
+      where('type', '==', 'announcement')
+    );
+
+    const unsubscribeNotifications = onSnapshot(q, (snapshot) => {
+      if (snapshot.empty) return;
+
+      const batch = writeBatch(db);
+      let count = 0;
+
+      snapshot.docs.forEach(d => {
+        const data = d.data();
+        const targetRoleCanonical = getCanonicalRole(data.recipientRole);
+        const notificationYearStr = normalizeYear(data.targetYear);
+
+        let isMatch = false;
+        if (data.recipient === 'all' || targetRoleCanonical === 'rep') {
+          if (!notificationYearStr || notificationYearStr === 'all' || notificationYearStr === userYearStr) {
+            isMatch = true;
+          }
+        }
+
+        if (isMatch) {
+          const ref = doc(db, 'notifications', d.id);
+          batch.update(ref, { read: true });
+          count++;
+        }
+      });
+
+      if (count > 0) {
+        batch.commit().catch(e => console.warn('Failed to commit mark-read batch:', e));
+      }
+    });
+
+    return () => unsubscribeNotifications();
+  }, [userRole, crYear, loading]);
+
   const visibleAnnouncements = useMemo(() => {
     const role = normalizeRole(userRole);
     return announcements.filter((item) => {
@@ -184,7 +240,11 @@ const SendAnnouncementScreen = () => {
         // Year filtering
         if (!item.targetYear || item.targetYear === 'all') return true;
 
-        const normalizeYear = (y) => String(y || '').replace('_', '').toLowerCase();
+        const normalizeYear = (v) => {
+          const s = String(v || '').toLowerCase().trim();
+          if (s === 'all' || !s) return s;
+          return s.replace(/[^0-9a-z]/g, '').replace('year', '');
+        };
         return normalizeYear(item.targetYear) === normalizeYear(crYear);
       }
       return false;
@@ -224,12 +284,14 @@ const SendAnnouncementScreen = () => {
 
       const announcementRef = await addDoc(collection(db, 'announcements'), payload);
 
+      const facultyNameForNotification = displayName || user.displayName || user.email?.split('@')[0] || 'Faculty Member';
+
       await addDoc(collection(db, 'notifications'), {
-        title: payload.title,
+        title: `${facultyNameForNotification} sent an announcement`,
         body: payload.message.slice(0, 140),
         recipient: 'all',
         recipientRole: 'rep',
-        facultyUid: user.uid, // Added for strict privacy filtering
+        facultyUid: user.uid,
         type: 'announcement',
         announcementId: announcementRef.id,
         read: false,
@@ -250,38 +312,57 @@ const SendAnnouncementScreen = () => {
   };
 
   const handleDeleteAnnouncement = async (id) => {
+    const roleNormalized = normalizeRole(userRole);
+
+    if (roleNormalized !== 'faculty') {
+      Alert.alert('Access Restricted', 'Only faculty can delete announcements.');
+      return;
+    }
+
     Alert.alert(
-      'Delete Announcement',
-      'Are you sure you want to delete this announcement from your history?',
+      'Delete Announcement?',
+      'Choose a deletion option:',
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Delete',
+          text: 'Delete for me',
+          onPress: async () => {
+            try {
+              const docRef = doc(db, 'announcements', id);
+              await updateDoc(docRef, { facultyDeleted: true });
+            } catch (error) {
+              console.error('Failed to delete for me', error);
+              Alert.alert('Error', 'Could not delete for me.');
+            }
+          },
+        },
+        {
+          text: 'Delete for everyone',
           style: 'destructive',
           onPress: async () => {
             try {
               const docRef = doc(db, 'announcements', id);
-              const roleNormalized = normalizeRole(userRole);
-
-              if (roleNormalized === 'faculty') {
-                await updateDoc(docRef, { facultyDeleted: true });
-              } else {
-                await updateDoc(docRef, {
-                  deletedByUids: arrayUnion(auth.currentUser.uid)
-                });
-              }
+              await deleteDoc(docRef);
+              Alert.alert('Success', 'Announcement deleted for everyone.');
             } catch (error) {
-              console.error('Failed to delete announcement', error);
-              Alert.alert('Error', 'Could not delete announcement.');
+              console.error('Failed to delete for everyone', error);
+              Alert.alert('Error', 'Could not delete for everyone.');
             }
           },
         },
-      ]
+      ],
+      { cancelable: true }
     );
   };
 
   const handleDeleteAllSorted = async () => {
     if (visibleAnnouncements.length === 0) return;
+
+    const roleNormalized = normalizeRole(userRole);
+    if (roleNormalized !== 'faculty') {
+      Alert.alert('Access Restricted', 'Only faculty can clear announcement history.');
+      return;
+    }
 
     Alert.alert(
       'Delete All',
@@ -295,18 +376,12 @@ const SendAnnouncementScreen = () => {
             setLoading(true);
             try {
               const batch = writeBatch(db);
-              const roleNormalized = normalizeRole(userRole);
               const uid = auth.currentUser.uid;
 
               visibleAnnouncements.forEach((item) => {
                 const docRef = doc(db, 'announcements', item.id);
-                if (roleNormalized === 'faculty') {
-                  batch.update(docRef, { facultyDeleted: true });
-                } else {
-                  batch.update(docRef, {
-                    deletedByUids: arrayUnion(uid)
-                  });
-                }
+                // Since we've already checked roleNormalized === 'faculty'
+                batch.update(docRef, { facultyDeleted: true });
               });
 
               await batch.commit();
@@ -346,12 +421,14 @@ const SendAnnouncementScreen = () => {
             </View>
           </View>
         </View>
-        <TouchableOpacity
-          onPress={() => handleDeleteAnnouncement(item.id)}
-          style={styles.deleteIconButton}
-        >
-          <Ionicons name="trash-outline" size={18} color="#e74c3c" />
-        </TouchableOpacity>
+        {normalizeRole(userRole) === 'faculty' && (
+          <TouchableOpacity
+            onPress={() => handleDeleteAnnouncement(item.id)}
+            style={styles.deleteIconButton}
+          >
+            <Ionicons name="trash-outline" size={18} color="#e74c3c" />
+          </TouchableOpacity>
+        )}
       </View>
       <Text style={styles.announcementMessage}>{item.message}</Text>
     </View>
@@ -403,12 +480,7 @@ const SendAnnouncementScreen = () => {
         </View>
       )}
 
-      {!showCompose && (
-        <View style={styles.readOnlyBanner}>
-          <Ionicons name="lock-closed" size={16} color="#f39c12" style={{ marginRight: 8 }} />
-          <Text style={styles.readOnlyText}>Viewing announcement history</Text>
-        </View>
-      )}
+
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
         {activeTab === 'compose' && showCompose ? (
@@ -494,15 +566,6 @@ const SendAnnouncementScreen = () => {
                 <Ionicons name="mail-open" size={48} color="#bdc3c7" />
                 <Text style={styles.emptyStateText}>No announcements yet</Text>
               </View>
-            )}
-            {hasAnnouncements && (
-              <TouchableOpacity
-                style={styles.deleteAllButton}
-                onPress={handleDeleteAllSorted}
-              >
-                <Ionicons name="trash-outline" size={14} color="#e74c3c" />
-                <Text style={styles.deleteAllText}>Clear All History</Text>
-              </TouchableOpacity>
             )}
           </View>
         )}
