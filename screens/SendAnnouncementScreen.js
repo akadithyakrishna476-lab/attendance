@@ -79,34 +79,36 @@ const SendAnnouncementScreen = () => {
   const canCompose = !readOnlyParam && normalizeRole(userRole) === 'faculty';
 
   useEffect(() => {
+    let isMounted = true;
     const user = auth.currentUser;
     if (!user) {
-      setLoading(false);
+      if (isMounted) setLoading(false);
       return;
     }
 
     const loadProfile = async () => {
       try {
         const { role } = await fetchUserRole(user.uid, user.email);
+        if (!isMounted) return;
         setUserRole(role);
 
         let name = user.displayName || (user.email ? user.email.split('@')[0] : 'Faculty');
         try {
           const facultyDoc = await getDoc(doc(db, 'faculty', user.uid));
-          if (facultyDoc.exists()) {
+          if (isMounted && facultyDoc.exists()) {
             const data = facultyDoc.data();
             name = data.name || name;
           }
         } catch (e) {
           console.warn('Could not load faculty profile name', e.message);
         }
-        setDisplayName(name);
+        if (isMounted) setDisplayName(name);
 
         // Load CR year if applicable
         const roleNormalized = normalizeRole(role);
         if (roleNormalized === 'class_representative' || roleNormalized === 'representative' || roleNormalized === 'cr') {
           const storedCRData = await AsyncStorage.getItem('crData');
-          if (storedCRData) {
+          if (isMounted && storedCRData) {
             const data = JSON.parse(storedCRData);
             // Support both year_1 and year1 formats
             let y = data.year || data.crYear || data.yearId;
@@ -129,55 +131,60 @@ const SendAnnouncementScreen = () => {
   useEffect(() => {
     if (loading || !userRole) return;
 
+    let isMounted = true;
     const role = normalizeRole(userRole);
     let announcementsQuery;
 
     if (role === 'faculty') {
       const uid = auth.currentUser?.uid;
       if (!uid) {
-        setLoading(false);
+        if (isMounted) setLoading(false);
         return;
       }
-      // RULE: Faculty can only see announcements they personally sent
       announcementsQuery = query(
         collection(db, 'announcements'),
         where('facultyUid', '==', uid),
         orderBy('createdAt', 'desc')
       );
     } else if (role === 'class_representative' || role === 'representative' || role === 'cr') {
-      // RULE: CR can see all for now, but memory filtered by year
       announcementsQuery = query(collection(db, 'announcements'), orderBy('createdAt', 'desc'));
     } else {
-      setLoading(false);
+      if (isMounted) setLoading(false);
       return;
     }
 
     const unsubscribe = onSnapshot(announcementsQuery, (snapshot) => {
+      if (!isMounted) return;
       const items = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
       setAnnouncements(items);
     }, (error) => {
       console.error('Announcements snapshot error:', error);
+      if (isMounted) setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, [userRole, loading]);
 
   // AUTO-CLEAR: When a Rep views this history, mark corresponding notifications as read
   useEffect(() => {
-    if (loading || !userRole) return;
+    if (loading || !userRole || !crYear) return;
 
-    const normalizeRole = (v) => (v || '').toString().toLowerCase().trim();
-    const normalizeYear = (v) => String(v || '').replace('_', '').replace('year', '').trim();
-    const getCanonicalRole = (r) => {
-      const val = normalizeRole(r);
+    let isMounted = true;
+    const normalizeRoleLocal = (v) => (v || '').toString().toLowerCase().trim();
+    const normalizeYearLocal = (v) => String(v || '').replace('_', '').replace('year', '').trim();
+    const getCanonicalRoleLocal = (r) => {
+      const val = normalizeRoleLocal(r);
       if (['class_representative', 'representative', 'cr', 'rep', 'class representative'].includes(val)) return 'rep';
       return val;
     };
 
-    const roleCanonical = getCanonicalRole(userRole);
+    const roleCanonical = getCanonicalRoleLocal(userRole);
     if (roleCanonical !== 'rep') return;
 
-    const userYearStr = normalizeYear(crYear);
+    const userYearStr = normalizeYearLocal(crYear);
     const q = query(
       collection(db, 'notifications'),
       where('read', '==', false),
@@ -185,15 +192,15 @@ const SendAnnouncementScreen = () => {
     );
 
     const unsubscribeNotifications = onSnapshot(q, (snapshot) => {
-      if (snapshot.empty) return;
+      if (!isMounted || snapshot.empty) return;
 
       const batch = writeBatch(db);
       let count = 0;
 
       snapshot.docs.forEach(d => {
         const data = d.data();
-        const targetRoleCanonical = getCanonicalRole(data.recipientRole);
-        const notificationYearStr = normalizeYear(data.targetYear);
+        const targetRoleCanonical = getCanonicalRoleLocal(data.recipientRole);
+        const notificationYearStr = normalizeYearLocal(data.targetYear);
 
         let isMatch = false;
         if (data.recipient === 'all' || targetRoleCanonical === 'rep') {
@@ -209,12 +216,17 @@ const SendAnnouncementScreen = () => {
         }
       });
 
-      if (count > 0) {
+      if (count > 0 && isMounted) {
         batch.commit().catch(e => console.warn('Failed to commit mark-read batch:', e));
       }
+    }, (error) => {
+      console.error('Notifications snapshot error:', error);
     });
 
-    return () => unsubscribeNotifications();
+    return () => {
+      isMounted = false;
+      unsubscribeNotifications();
+    };
   }, [userRole, crYear, loading]);
 
   const visibleAnnouncements = useMemo(() => {
@@ -305,9 +317,9 @@ const SendAnnouncementScreen = () => {
       Alert.alert('Announcement sent', 'Class representatives will be notified.');
     } catch (error) {
       console.error('Failed to send announcement', error);
-      Alert.alert('Error', 'Could not send the announcement. Please try again.');
+      if (isMounted) Alert.alert('Error', 'Could not send the announcement. Please try again.');
     } finally {
-      setSending(false);
+      if (isMounted) setSending(false);
     }
   };
 

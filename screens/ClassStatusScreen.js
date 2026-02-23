@@ -138,7 +138,8 @@ const ClassStatusScreen = () => {
         try {
             const user = auth.currentUser;
             if (!user) {
-                router.replace('/role-select');
+                // Auth not yet initialized — do not navigate away; just stop loading
+                setLoading(false);
                 return;
             }
 
@@ -219,22 +220,24 @@ const ClassStatusScreen = () => {
 
     useFocusEffect(
         useCallback(() => {
+            let isMounted = true;
             let cleanup;
             if (todayDate && (userRole === 'REP' ? (userDept && selectedYear) : true)) {
                 const startFetch = async () => {
-                    cleanup = await fetchTimetableAndStatuses();
+                    cleanup = await fetchTimetableAndStatuses(isMounted);
                 };
                 startFetch();
             }
             return () => {
+                isMounted = false;
                 if (cleanup && typeof cleanup === 'function') cleanup();
             };
         }, [userRole, userDept, selectedYear, todayDate, currentTimeMinutes])
     );
 
-    const fetchTimetableAndStatuses = async () => {
+    const fetchTimetableAndStatuses = async (isMounted) => {
         try {
-            setLoading(true);
+            if (isMounted) setLoading(true);
             const now = new Date();
             const dayName = DAYS[now.getDay()];
 
@@ -251,6 +254,7 @@ const ClassStatusScreen = () => {
 
             const slotsRef = collection(db, 'timetable', userDept, selectedYear, dayName, 'slots');
             const unsubSlots = onSnapshot(slotsRef, (snapshot) => {
+                if (!isMounted) return;
                 let slots = snapshot.docs.map(d => ({
                     id: d.id,
                     ...d.data()
@@ -281,7 +285,7 @@ const ClassStatusScreen = () => {
                 setTimetableSlots(slots);
             });
 
-            setLoading(false);
+            if (isMounted) setLoading(false);
             return () => unsubSlots();
         } catch (error) {
             console.error('Error fetching data:', error);
@@ -331,7 +335,7 @@ const ClassStatusScreen = () => {
                 facultyArrivalStatus: arrivalStatus,
                 classStatus: currentClassStatus,
                 statusDate: todayDate,
-                statusMarkedBy: auth.currentUser.uid,
+                statusMarkedBy: auth.currentUser?.uid || null,
                 statusMarkedAt: new Date().toISOString(),
                 lastUpdated: serverTimestamp()
             };

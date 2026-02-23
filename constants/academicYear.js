@@ -1,17 +1,18 @@
 // Global academic year setting used for display mapping.
-// FIXED MAPPING: Year 1 = 2025, Year 2 = 2024, Year 3 = 2023, Year 4 = 2022.
-// DO NOT CHANGE THIS VALUE - It is intentionally fixed to 2025.
-const _currentAcademicYear = 2025;
+let _currentAcademicYear = 2025; // Default fallback
 
 // Getter function for current academic year (Mapping Base)
-// Always returns 2025 - this is a FIXED value
 export const getCurrentAcademicYear = () => _currentAcademicYear;
 
-// This function is deprecated and should not be used
-// The academic year is FIXED at 2025 and should not be changed
+/**
+ * Update the current academic year dynamically.
+ * This should be called by academicYearManager.js after fetching from Firestore.
+ */
 export const setCurrentAcademicYear = (year) => {
-  console.warn('⚠️ setCurrentAcademicYear is deprecated - Academic year is FIXED at 2025');
-  // Do nothing - prevent any changes to the academic year
+  if (year && !isNaN(year)) {
+    _currentAcademicYear = parseInt(year, 10);
+    console.log(`📅 Academic year updated to: ${_currentAcademicYear}`);
+  }
 };
 
 /**

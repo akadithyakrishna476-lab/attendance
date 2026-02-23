@@ -3,7 +3,7 @@ import { Picker } from '@react-native-picker/picker';
 import { useFocusEffect } from '@react-navigation/native';
 import { useNavigation } from 'expo-router';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, collectionGroup, deleteDoc, doc, getDoc, getDocs, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { collection, collectionGroup, deleteDoc, doc, getDoc, getDocs, limit, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -154,15 +154,33 @@ const TimetableScreen = () => {
   useFocusEffect(
     useCallback(() => {
       const onBackPress = () => {
-        if (navigation.canGoBack()) {
-          navigation.goBack();
+        // Defensive: Check if a picker was just dismissed/interacted with
+        // Native pickers on Android often trigger a back press event when dismissed
+        // Avoid double tap or involuntary triggers
+        // Increased to 2000ms to handle slower UI interactions on some devices
+        const now = Date.now();
+        if (now - lastPickerInteractionTime.current < 2000) {
+          console.log('[Timetable] Ignoring back press likely caused by Picker dismissal');
+          return true; // Consume event, don't close modal or navigate
+        }
+
+        // If any modals are open, close them first instead of navigating back
+        if (showEditModal || showStatusModal || detailModalVisible || showYearDropdown) {
+          setShowEditModal(false);
+          setShowStatusModal(false);
+          setDetailModalVisible(false);
+          setShowYearDropdown(false);
           return true;
+        }
+
+        if (navigation.canGoBack()) {
+          return false;
         }
         return false;
       };
       const subscription = BackHandler.addEventListener('hardwareBackPress', onBackPress);
       return () => subscription.remove();
-    }, [navigation])
+    }, [navigation, showEditModal, showStatusModal, detailModalVisible, showYearDropdown])
   );
 
   const [timetable, setTimetable] = useState({});
@@ -176,12 +194,39 @@ const TimetableScreen = () => {
   const [facultyName, setFacultyName] = useState('');
   const [facultyClasses, setFacultyClasses] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [availableSchemes, setAvailableSchemes] = useState([]);
+  const [availableYearsForScheme, setAvailableYearsForScheme] = useState([]);
+  const [availableSemesters, setAvailableSemesters] = useState([]);
+  const [availableSubjects, setAvailableSubjects] = useState([]);
+
   const [availableDepartments, setAvailableDepartments] = useState([]);
+  const [loadingDepts, setLoadingDepts] = useState(false);
+  const [selectedDeptId, setSelectedDeptId] = useState(null);
+  const [selectedSchemeId, setSelectedSchemeId] = useState(null);
+  const [selectedYearId, setSelectedYearId] = useState(null);
+  const [selectedSemId, setSelectedSemId] = useState(null);
+  const [selectedSubjectObj, setSelectedSubjectObj] = useState(null);
+
+  const [detailModalVisible, setDetailModalVisible] = useState(false);
+  const [detailSubject, setDetailSubject] = useState(null);
+  const [isMounted, setIsMounted] = useState(true);
+
+  useEffect(() => {
+    setIsMounted(true);
+    return () => setIsMounted(false);
+  }, []);
+
   const listenersRef = useRef([]);
+  const isInternalChange = useRef(false);
+  const lastPickerInteractionTime = useRef(0);
+  const isPickerOpen = useRef(false);
+  const schemesCacheRef = useRef(null); // Cache schemes after first load
+  const deptsCacheRef = useRef({}); // Cache depts per schemeId
 
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
   const [editDepartment, setEditDepartment] = useState(null);
+  const [deptFirestoreId, setDeptFirestoreId] = useState(null); // Firestore dept doc ID used in subjects path
   const [userCollegeId, setUserCollegeId] = useState(null);
   const [showYearDropdown, setShowYearDropdown] = useState(false);
   const [showStatusModal, setShowStatusModal] = useState(false);
@@ -216,6 +261,7 @@ const TimetableScreen = () => {
   useEffect(() => {
     // Robust Auth Listener
     const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      if (!isMounted) return;
       if (user) {
         // User logged in, load data
         loadUserRoleAndTimetable();
@@ -240,27 +286,6 @@ const TimetableScreen = () => {
     console.log(`[Timetable] editClass changed to: "${editClass}", Type: ${typeof editClass}`);
   }, [editClass]);
 
-  const fetchAvailableDepartments = async (collegeId) => {
-    if (!collegeId) return;
-    try {
-      const deptsRef = collection(db, 'colleges', collegeId, 'departments');
-      const deptsSnapshot = await getDocs(query(deptsRef, where('isActive', '==', true)));
-      const deptsList = deptsSnapshot.docs.map(d => {
-        const data = d.data();
-        const deptName = safe(data.name || data.departmentName || d.id, 'Unknown');
-        return {
-          id: d.id,
-          name: deptName,
-          code: getDepartmentCode(deptName, d.id)
-        };
-      }).filter(d => d.name !== 'undefined' && d.id !== 'undefined');
-
-      console.log(`[Timetable] Loaded ${deptsList.length} legitimate departments.`);
-      setAvailableDepartments(deptsList);
-    } catch (error) {
-      console.error('Error fetching available departments:', error);
-    }
-  };
 
   const getDepartmentCode = (deptName, deptId) => {
     const sName = safe(deptName, null);
@@ -298,6 +323,223 @@ const TimetableScreen = () => {
 
     return null; // Strict: Return null if no match found
   };
+
+  // 1. SCHEME: Load once at mount using getDocs (no per-modal listener leak)
+  useEffect(() => {
+    const loadSchemes = async () => {
+      // Use cache if already loaded
+      if (schemesCacheRef.current) {
+        setAvailableSchemes(schemesCacheRef.current);
+        return;
+      }
+      try {
+        const combinedIds = new Set();
+        const [schemesSnap, subjectsSnap] = await Promise.all([
+          getDocs(collection(db, 'schemes')),
+          getDocs(collection(db, 'subjects'))
+        ]);
+        schemesSnap.docs.forEach(d => { if (/^\d{4}$/.test(d.id)) combinedIds.add(d.id); });
+        subjectsSnap.docs.forEach(d => { if (/^\d{4}$/.test(d.id)) combinedIds.add(d.id); });
+
+        const found = Array.from(combinedIds)
+          .map(id => ({ id }))
+          .sort((a, b) => b.id.localeCompare(a.id));
+
+        const result = found.length > 0 ? found : [{ id: '2019' }, { id: '2024' }];
+        if (isMounted) {
+          schemesCacheRef.current = result; // Cache for subsequent modal opens
+          setAvailableSchemes(result);
+        }
+      } catch (err) {
+        console.warn('[Timetable] Failed to load schemes, using defaults:', err.message);
+        const fallback = [{ id: '2019' }, { id: '2024' }];
+        if (isMounted) {
+          schemesCacheRef.current = fallback;
+          setAvailableSchemes(fallback);
+        }
+      }
+    };
+
+    // Load schemes at mount, not per modal open
+    loadSchemes();
+  }, []);
+
+  // Clear modal picker selections when modal closes
+  useEffect(() => {
+    if (!showEditModal && !isInternalChange.current) {
+      setSelectedSchemeId(null);
+      setSelectedDeptId(null);
+      setSelectedYearId(null);
+      setSelectedSemId(null);
+      setSelectedSubjectObj(null);
+    }
+  }, [showEditModal]);
+
+  // 2. DEPARTMENTS: Fetch unique department IDs for selected scheme — OPTIMIZED
+  useEffect(() => {
+    if (!isInternalChange.current) {
+      setSelectedDeptId(null);
+      setAvailableDepartments([]);
+    }
+
+    if (!selectedSchemeId || !userCollegeId) {
+      setAvailableDepartments([]);
+      setLoadingDepts(false);
+      return;
+    }
+
+    // Use per-scheme dept cache to avoid re-fetching
+    const cacheKey = `${selectedSchemeId}_${userCollegeId}`;
+    if (deptsCacheRef.current[cacheKey]) {
+      if (isMounted) {
+        setAvailableDepartments(deptsCacheRef.current[cacheKey]);
+        setLoadingDepts(false);
+      }
+      return;
+    }
+
+    console.log(`[Timetable] Fetching departments for scheme: ${selectedSchemeId}`);
+    if (isMounted) setLoadingDepts(true);
+
+    const fetchDepts = async () => {
+      try {
+        // Step A: Fetch all departments in this college for name mapping
+        const collDeptsRef = collection(db, 'colleges', userCollegeId, 'departments');
+        const collSnap = await getDocs(collDeptsRef);
+        const deptMap = {};
+        collSnap.forEach(d => {
+          const data = d.data();
+          deptMap[d.id] = data.departmentName || data.name || data.shortName || d.id;
+        });
+
+        // Step B: OPTIMIZED — fetch directly from subjects/{schemeId} sub-docs instead
+        // of 8 parallel collectionGroup scans across the entire database
+        let deptIds = new Set();
+        try {
+          const schemeDocRef = collection(db, 'subjects', selectedSchemeId);
+          const schemeSnap = await getDocs(schemeDocRef);
+          schemeSnap.docs.forEach(d => {
+            // Each document under subjects/{schemeId} is a dept ID
+            if (d.id && d.id !== 'metadata') deptIds.add(d.id);
+          });
+        } catch (directErr) {
+          console.warn('[Timetable] Direct dept fetch failed, trying college depts:', directErr.message);
+        }
+
+        // Fallback: if no depts found via direct path, use college dept list
+        if (deptIds.size === 0 && collSnap.docs.length > 0) {
+          collSnap.docs.forEach(d => deptIds.add(d.id));
+        }
+
+        const found = Array.from(deptIds).map(id => ({
+          id,
+          name: deptMap[id] || id
+        })).sort((a, b) => a.name.localeCompare(b.name));
+
+        console.log(`[Timetable] Discovered ${found.length} departments for scheme ${selectedSchemeId}`);
+        if (isMounted) {
+          deptsCacheRef.current[cacheKey] = found; // Cache result
+          setAvailableDepartments(found);
+        }
+      } catch (err) {
+        console.warn('[Timetable] Error fetching departments:', err);
+        // Fallback: show all college departments
+        try {
+          const collDeptsRef = collection(db, 'colleges', userCollegeId, 'departments');
+          const snap = await getDocs(collDeptsRef);
+          const fallback = snap.docs.map(d => ({
+            id: d.id,
+            name: d.data().departmentName || d.data().name || d.id
+          }));
+          if (isMounted) setAvailableDepartments(fallback);
+        } catch (_) {
+          if (isMounted) setAvailableDepartments([]);
+        }
+      } finally {
+        if (isMounted) setLoadingDepts(false);
+      }
+    };
+
+    fetchDepts();
+  }, [selectedSchemeId, userCollegeId]);
+
+  // 3. YEARS: Static list (1-4)
+  useEffect(() => {
+    if (!isInternalChange.current) {
+      setSelectedYearId(null);
+      setAvailableYearsForScheme([]);
+    }
+
+    if (!selectedSchemeId || !selectedDeptId) return;
+
+    if (isMounted) {
+      setAvailableYearsForScheme([
+        { id: 'year_1', label: 'Year 1' },
+        { id: 'year_2', label: 'Year 2' },
+        { id: 'year_3', label: 'Year 3' },
+        { id: 'year_4', label: 'Year 4' }
+      ]);
+    }
+  }, [selectedSchemeId, selectedDeptId]);
+
+  // 4. SEMESTERS: Statically determined from YearId (e.g. year_1 -> sem_1, sem_2)
+  // subjects/{schemeId}/{deptId}/{yearId}/{semId} is the path, but {semId} is a subcollection.
+  useEffect(() => {
+    if (!isInternalChange.current) {
+      setSelectedSemId(null);
+      setAvailableSemesters([]);
+    }
+
+    if (!selectedSchemeId || !selectedDeptId || !selectedYearId) return;
+
+    console.log(`[Timetable] Setting static semesters for: ${selectedYearId}`);
+    const yearNum = parseInt(selectedYearId.replace('year_', ''));
+    const mapping = {
+      1: [{ id: 'sem_1', label: 'Semester 1' }, { id: 'sem_2', label: 'Semester 2' }],
+      2: [{ id: 'sem_3', label: 'Semester 3' }, { id: 'sem_4', label: 'Semester 4' }],
+      3: [{ id: 'sem_5', label: 'Semester 5' }, { id: 'sem_6', label: 'Semester 6' }],
+      4: [{ id: 'sem_7', label: 'Semester 7' }, { id: 'sem_8', label: 'Semester 8' }]
+    };
+    const found = mapping[yearNum] || [];
+    if (isMounted) setAvailableSemesters(found);
+  }, [selectedSchemeId, selectedDeptId, selectedYearId]);
+
+  // 5. SUBJECTS: Fetch from subjects/{schemeId}/{deptId}/{yearId}/{semId}
+  useEffect(() => {
+    if (!isInternalChange.current) {
+      setSelectedSubjectObj(null);
+      setAvailableSubjects([]);
+    }
+
+    if (!selectedSchemeId || !selectedDeptId || !selectedYearId || !selectedSemId) return;
+
+    const path = `subjects/${selectedSchemeId}/${selectedDeptId}/${selectedYearId}/${selectedSemId}`;
+    console.log(`[Timetable] Subscribing to subjects at: ${path}`);
+
+    const unsubscribe = onSnapshot(
+      collection(db, 'subjects', selectedSchemeId, selectedDeptId, selectedYearId, selectedSemId),
+      (snapshot) => {
+        try {
+          if (!snapshot) return;
+          const list = snapshot.docs
+          if (isMounted) {
+            setAvailableSubjects(list || []);
+            console.log(`[Timetable] Loaded ${list.length} subjects from ${path}`);
+          }
+        } catch (err) {
+          console.warn('[Timetable] subjects snapshot error:', err);
+        }
+      },
+      err => {
+        console.warn(`[Timetable] subjects err at ${path}:`, err);
+        setAvailableSubjects([]);
+      }
+    );
+    return () => unsubscribe();
+  }, [selectedSchemeId, selectedDeptId, selectedYearId, selectedSemId]);
+
+  // No-op - moved logic into individual effects to prevent race conditions
+  useEffect(() => { }, [selectedSchemeId, selectedYearId, selectedSemId]);
 
   // ============================================
   // AsyncStorage Helper Functions (DEPRECATED)
@@ -370,8 +612,10 @@ const TimetableScreen = () => {
       setLoading(true);
       const currentUser = auth.currentUser;
       if (!currentUser) {
-        Alert.alert('Error', 'Please login to view timetable');
-        setLoading(false);
+        if (isMounted) {
+          Alert.alert('Error', 'Please login to view timetable');
+          setLoading(false);
+        }
         return;
       }
 
@@ -389,6 +633,124 @@ const TimetableScreen = () => {
         let deptFromDb = safe(userData.departmentName || userData.department, 'GEN');
         let deptIdFromDb = safe(userData.departmentCode || userData.departmentId, 'GEN');
 
+        // ID Discovery logic (Self-Healing)
+        const discoverIds = async (rawCollegeId, rawDeptName, rawDeptId) => {
+          try {
+            console.log(`[Timetable] Discovery starting for College: ${rawCollegeId}, Dept: ${rawDeptName}/${rawDeptId}`);
+
+            // Step 1: Resolve College Doc ID
+            let resolvedCollegeDocId = rawCollegeId;
+            const collegesRef = collection(db, 'colleges');
+            const colSnap = await getDocs(collegesRef);
+            if (colSnap.docs.length > 0) {
+              const matches = colSnap.docs.filter(d => {
+                const dData = d.data();
+                const dCode = (dData.collegeId || dData.code || '').trim().toUpperCase();
+                const dName = (dData.name || dData.collegeName || '').trim().toUpperCase();
+                const t = (rawCollegeId || '').trim().toUpperCase();
+                return d.id === t || dCode === t || dName === t || t.includes(dName) || dName.includes(t);
+              });
+
+              if (matches.length > 0) {
+                // If multiple matches (like duplicates), pick one that has departments subcollection actually populated
+                // Since we can't easily check count, we'll try to find one with a name match or just pick the best candidate
+                let bestMatch = matches[0];
+                for (const m of matches) {
+                  try {
+                    const dSnap = await getDocs(query(collection(db, 'colleges', m.id, 'departments'), limit(1)));
+                    if (!dSnap.empty) {
+                      bestMatch = m;
+                      break;
+                    }
+                  } catch (limitErr) {
+                    console.warn('[Timetable] getDocs with limit failed:', limitErr.message);
+                  }
+                }
+                resolvedCollegeDocId = bestMatch.id;
+                console.log(`[Timetable] Resolved College Doc ID: ${resolvedCollegeDocId}`);
+                if (isMounted) setUserCollegeId(resolvedCollegeDocId);
+              }
+            }
+
+            // Step 2: Proactive Discovery (Probing)
+            const candidates = new Set();
+            if (rawDeptId) candidates.add(rawDeptId);
+            if (rawDeptName) candidates.add(rawDeptName);
+            if (rawDeptName) {
+              // Add abbreviations (e.g., "Information Technology" -> "IT")
+              const words = rawDeptName.split(/\s+/);
+              if (words.length > 1) {
+                candidates.add(words.map(w => w[0]).join('').toUpperCase());
+              }
+            }
+
+            // Common codes fallback
+            ['IT', 'CSE', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AI', 'DS', 'AIML', 'BSH', 'GEN'].forEach(c => candidates.add(c));
+
+            // Fetch names/IDs from the college's departments subcollection
+            if (resolvedCollegeDocId) {
+              try {
+                const deptsRef = collection(db, 'colleges', resolvedCollegeDocId, 'departments');
+                const deptsSnap = await getDocs(deptsRef);
+                deptsSnap.forEach(d => {
+                  candidates.add(d.id);
+                  const dName = d.data().name || d.data().departmentName;
+                  if (dName) {
+                    candidates.add(dName);
+                    candidates.add(dName.toUpperCase());
+                    // Try code if available in data
+                    if (d.data().code) candidates.add(d.data().code);
+                    if (d.data().departmentCode) candidates.add(d.data().departmentCode);
+                  }
+                });
+              } catch (e) {
+                console.warn('[Timetable] Failed to list departments for discovery:', e.message);
+              }
+            }
+
+            const candidatesList = Array.from(candidates).filter(Boolean);
+            console.log(`[Timetable] Probing ${candidatesList.length} candidates for subjects path:`, candidatesList);
+
+            // Probe root subjects collection for the first working ID
+            const schemesToProbe = Array.from(availableSchemes.map(s => s.id));
+            if (schemesToProbe.length === 0) schemesToProbe.push('2019', '2024'); // Fallback probe
+
+            for (const c of candidatesList) {
+              for (const s of schemesToProbe) {
+                try {
+                  const testRef = collection(db, 'subjects', s, c);
+                  const testSnap = await getDocs(query(testRef, limit(10))).catch(() => ({ docs: [], empty: true }));
+
+                  // HIGHER CONFIDENCE: Does it have Year docs?
+                  const hasYears = testSnap.docs.some(d => d.id.startsWith('year_'));
+
+                  // MEDIUM CONFIDENCE: Does the collection exist at all in subjects hierarchy? (Supports Phantoms)
+                  if (hasYears || !testSnap.empty) {
+                    console.log(`[Timetable] ??? DISCOVERED IDENTIFIER: "${c}" (HasYears: ${hasYears})`);
+
+                    // SANITIZE: Take only the last segment if it's a path (e.g., "dept/IT" -> "IT")
+                    const sanitized = c.includes('/') ? c.split('/').pop() : c;
+                    if (isMounted) setDeptFirestoreId(sanitized);
+                    return sanitized;
+                  }
+                } catch (e) {
+                  // Ignore permission errors
+                }
+              }
+            }
+
+            // Fallback: If no probe succeeded, use the most specific data we have
+            const rawFallback = rawDeptId || rawDeptName || 'GEN';
+            const fallback = rawFallback.includes('/') ? rawFallback.split('/').pop() : rawFallback;
+            console.warn(`[Timetable] Probing failed to find data, falling back to: ${fallback}`);
+            setDeptFirestoreId(fallback);
+            return fallback;
+          } catch (err) {
+            console.warn('[Timetable] Critical Discovery failure:', err);
+          }
+          return rawDeptId;
+        };
+
         if (role === 'faculty') {
           const facultyDoc = await getDoc(doc(db, 'faculty', currentUser.uid));
           if (facultyDoc.exists()) {
@@ -397,6 +759,8 @@ const TimetableScreen = () => {
             deptIdFromDb = fData.departmentCode || fData.departmentId || deptIdFromDb;
             name = safe(fData.name, name);
             collegeId = safe(fData.collegeId, collegeId);
+
+            await discoverIds(collegeId, deptFromDb, deptIdFromDb);
           }
         } else if (role === 'cr') {
           // For CRs, fetch from the classrepresentative collection for accurate assignment data
@@ -433,10 +797,11 @@ const TimetableScreen = () => {
 
                   deptFromDb = crData.departmentName || code;
                   deptIdFromDb = code;
-
-                  name = safe(crData.name || crData.studentName, name);
                   collegeId = safe(crData.collegeId, collegeId);
 
+                  await discoverIds(collegeId, deptFromDb, deptIdFromDb);
+
+                  name = safe(crData.name || crData.studentName, name);
                   console.log(`[Timetable] ? Found CR assignment in ${yearPath}/${subColName}`);
                   foundAssignment = true;
                   break;
@@ -456,24 +821,20 @@ const TimetableScreen = () => {
         const finalDeptCode = getDepartmentCode(deptFromDb, deptIdFromDb);
         const finalYear = normalizeYearName(yearFromDb);
 
-        console.log(`[Timetable] SANITIZED -> Role: ${role}, Dept: ${finalDeptCode}, Year: ${finalYear}, College: ${collegeId}`);
+        if (isMounted) {
+          setUserRole(role);
+          setUserDepartment(finalDeptCode);
+          setUserClass(finalYear);
+          setFacultyName(name);
 
-        if (collegeId) {
-          await fetchAvailableDepartments(collegeId);
-        } else {
-          console.warn('[Timetable] No collegeId found for user. Available departments list will be limited.');
-          // Fallback: use user's own department as the only option
-          setAvailableDepartments([{ id: 'default', name: finalDeptCode || 'My Department', code: finalDeptCode || 'GEN' }]);
+          // Only set userCollegeId if it wasn't already set by discoverIds (to avoid overwriting resolved doc ID with raw value)
+          if (collegeId && !userCollegeId) {
+            setUserCollegeId(collegeId);
+          }
         }
 
-        setUserRole(role);
-        setUserDepartment(finalDeptCode);
-        setUserClass(finalYear);
-        setFacultyName(name);
-        setUserCollegeId(collegeId);
-
         if (role === 'faculty') {
-          setFacultyClasses(YEAR_OPTIONS);
+          if (isMounted) setFacultyClasses(YEAR_OPTIONS);
           loadFullTimetable(finalDeptCode, YEAR_OPTIONS, 'faculty', currentUser.uid, collegeId);
         } else {
           // STRICT: For CR, if year is missing, we must NOT default to Year 1 silently.
@@ -482,18 +843,20 @@ const TimetableScreen = () => {
           if (!finalYear) {
             console.error('[Timetable] CR year could not be normalized:', yearFromDb);
           }
-          setUserClass(normYear);
+          if (isMounted) setUserClass(normYear);
           // FORCE locked view for CR
           loadFullTimetable(finalDeptCode, [normYear], 'cr', currentUser.uid, collegeId);
         }
-        setLoading(false);
+        if (isMounted) setLoading(false);
         return;
       }
-      setLoading(false);
+      if (isMounted) setLoading(false);
     } catch (error) {
       console.error('Error loading user role:', error);
-      Alert.alert('Error', 'Failed to load timetable settings');
-      setLoading(false);
+      if (isMounted) {
+        Alert.alert('Error', 'Failed to load timetable settings');
+        setLoading(false);
+      }
     }
   };
 
@@ -516,7 +879,7 @@ const TimetableScreen = () => {
         const resultsRef = { own: {} };
 
         const updateState = () => {
-          setTimetable({ ...resultsRef.own });
+          if (isMounted) setTimetable({ ...resultsRef.own });
         };
 
         // LISTENER 1: Authoritative - Everything I created (any college/dept)
@@ -525,6 +888,7 @@ const TimetableScreen = () => {
         // but they ARE available in Class Status screen
         const ownQuery = query(slotsGroupRef, where('facultyId', '==', uid));
         const unsubOwn = onSnapshot(ownQuery, (snapshot) => {
+          if (!isMounted) return;
           const combined = {};
           snapshot.docs.forEach(doc => {
             const data = doc.data();
@@ -557,10 +921,11 @@ const TimetableScreen = () => {
 
         const updateRepState = () => {
           // Merge: Global (Faculty) always overrides Local (Rep)
-          const merged = { ...streams.local, ...streams.global };
-          console.log(`[Timetable] 📊 CR State Updated - Total Slots: ${Object.keys(merged).length}`);
-          console.log(`[Timetable] Global Slots: ${Object.keys(streams.global).length}, Local Slots: ${Object.keys(streams.local).length}`);
-          setTimetable(merged);
+          if (isMounted) {
+            const merged = { ...streams.local, ...streams.global };
+            console.log(`[Timetable] 📊 CR State Updated - Total Slots: ${Object.keys(merged).length}`);
+            setTimetable(merged);
+          }
         };
 
         // STREAM 1: Global Faculty Data (Listen to dept/year/day)
@@ -570,10 +935,10 @@ const TimetableScreen = () => {
             console.log(`[Timetable] ?? Setting up listener for: ${queryPath}`);
             const slotsColRef = collection(db, 'timetable', department, year, day, 'slots');
             const unsubGlobal = onSnapshot(slotsColRef, (snapshot) => {
+              if (!isMounted) return;
               console.log(`[Timetable] ?? Snapshot received for ${queryPath} - Found ${snapshot.docs.length} slots`);
 
               // CRITICAL: Filter out existing keys for THIS day to handle deletions correctly
-              // Otherwise, old mutated streams.global keys persist ghost entries
               Object.keys(streams.global).forEach(key => {
                 if (key.startsWith(`${day}-`)) {
                   delete streams.global[key];
@@ -615,6 +980,8 @@ const TimetableScreen = () => {
     const entry = timetable[slot.key];
     if (!entry) return;
 
+    isInternalChange.current = true;
+
     // Use current settings
     setSelectedSlot(slot);
     setEditSubject(entry.subjectName || '');
@@ -622,23 +989,29 @@ const TimetableScreen = () => {
     setEditDepartment(entry.department || userDepartment);
 
     // Set Status (for toggle UI in Edit Modal)
-    // We can rely on handleSaveSlot to read the status from a local state if we add one,
-    // OR we can rely on the user toggling it. 
-    // BUT the requirement is "Inside the Edit modal, include Faculty Arrival / Class Status options"
-    // So we need state variables for that.
-    // Let's assume we use the existing `selectedSlot` context or a new state.
-    // Simplest: Add local state `editArrivalStatus`.
-
-    // Wait, handleSaveSlot uses `selectedSlot`. 
-    // We should probably just let handleSaveSlot read `editSubject`, `editClass`, `editDepartment`.
-    // And for Status, we need new state.
-
-    // Let's initialize status state from entry
     setEditStatus((entry.facultyArrivalStatus === 'ARRIVED' || entry.facultyArrivalStatus === 'NOT_ARRIVED') ? entry.facultyArrivalStatus : null);
+
+    // Initialize hierarchical selection if data exists
+    if (entry.schemeId) {
+      setSelectedSchemeId(entry.schemeId);
+      setSelectedDeptId(entry.departmentId || null);
+      setEditDepartment(entry.department || null);
+      setSelectedYearId(entry.schemeYearId);
+      setSelectedSemId(entry.semesterId);
+      setSelectedSubjectObj({
+        id: entry.subjectId,
+        fullName: entry.subjectFullName,
+        shortName: entry.subjectShortName,
+        code: entry.subjectCode
+      });
+    }
 
     setStartTime(slot.timeSlot.startTime);
     setEndTime(slot.timeSlot.endTime);
     setShowEditModal(true);
+
+    // Release after states have propagated
+    setTimeout(() => { isInternalChange.current = false; }, 200);
   };
 
   const [editStatus, setEditStatus] = useState(null); // New State for Status Toggle in Edit Modal
@@ -668,6 +1041,12 @@ const TimetableScreen = () => {
       setEditDepartment(userDepartment || 'GEN');
       setEditStatus(null); // Reset status
 
+      setSelectedSchemeId(null);
+      setSelectedDeptId(null);
+      setSelectedYearId(null);
+      setSelectedSemId(null);
+      setSelectedSubjectObj(null);
+
       setSelectedSlot({ day, timeSlot, key });
       setStartTime(timeSlot.startTime);
       setEndTime(timeSlot.endTime);
@@ -680,15 +1059,16 @@ const TimetableScreen = () => {
     let isEditMode = false;
 
     if (entry) {
-      if (entry.facultyId === auth.currentUser.uid) {
-        // Edit own slot
-        isEditMode = true;
-      } else {
-        // View/Override others
-        // isEditMode = true; // Faculty overrides allowed
-      }
+      // If entry exists, show details popup instead of edit modal if it's faculty entry
+      // OR if user just wants to view details.
+      // But we need a way to trigger edit.
+      // The requirement says "On Long Press / Hover / Tap: Show Full Name + Code"
+      setDetailSubject(entry);
+      setDetailModalVisible(true);
+      return;
     }
 
+    isInternalChange.current = true;
     setSelectedSlot({ day, timeSlot, entry, key });
 
     let nextSubject = '';
@@ -696,13 +1076,27 @@ const TimetableScreen = () => {
     let nextDept = null;
 
     if (entry) {
-      nextSubject = entry.subjectName || '';
+      nextSubject = entry.subjectShortName || entry.subjectName || '';
       nextClass = normalizeYearName(entry.year) || 'Year 1';
       nextDept = entry.department || null;
+
+      setSelectedSchemeId(entry.schemeId || null);
+      setSelectedDeptId(entry.departmentId || null);
+      setSelectedYearId(entry.schemeYearId || null);
+      setSelectedSemId(entry.semesterId || null);
+      setSelectedSubjectObj(entry.subjectId ? {
+        id: entry.subjectId,
+        fullName: entry.subjectFullName,
+        shortName: entry.subjectShortName,
+        code: entry.subjectCode
+      } : null);
     } else {
       nextClass = 'Year 1';
-      const myDeptExists = availableDepartments.find(d => d.code === userDepartment);
-      nextDept = myDeptExists ? userDepartment : null;
+      setSelectedSchemeId(null);
+      setSelectedDeptId(null);
+      setSelectedYearId(null);
+      setSelectedSemId(null);
+      setSelectedSubjectObj(null);
     }
 
     setEditSubject(nextSubject);
@@ -713,19 +1107,33 @@ const TimetableScreen = () => {
     setStartTime(timeSlot.startTime);
     setEndTime(timeSlot.endTime);
     setShowEditModal(true);
+
+    setTimeout(() => { isInternalChange.current = false; }, 200);
   };
 
   const handleSaveSlot = async (forceOverwrite = false) => {
-    if (!editSubject || !editSubject.trim()) {
-      Alert.alert('Error', 'Please enter subject name');
+    if (!selectedSchemeId) {
+      Alert.alert('Validation Error', 'Please select a Scheme');
+      return;
+    }
+    if (!selectedYearId) {
+      Alert.alert('Validation Error', 'Please select a Year');
+      return;
+    }
+    if (!selectedSemId) {
+      Alert.alert('Validation Error', 'Please select a Semester');
+      return;
+    }
+    if (!selectedSubjectObj) {
+      Alert.alert('Validation Error', 'Please select a Subject from the dropdown');
+      return;
+    }
+    if (!selectedDeptId) {
+      Alert.alert('Validation Error', 'Please select a Department Context');
       return;
     }
     if (!editClass) {
-      Alert.alert('Error', 'Please select a class/year');
-      return;
-    }
-    if (!editDepartment) {
-      Alert.alert('Error', 'Please select a department');
+      Alert.alert('Validation Error', 'Class context is missing. Please re-select the Year.');
       return;
     }
 
@@ -734,20 +1142,22 @@ const TimetableScreen = () => {
       const slotId = selectedSlot.timeSlot.id; // snake_case like '08_30_09_30'
       const day = selectedSlot.day;
       const year = normalizeYearName(editClass);
-      const targetDept = editDepartment.trim().toUpperCase();
+
+      // Use helper to get a short code for the timetable path
+      const targetDept = getDepartmentCode(editDepartment, selectedDeptId);
 
       // --- Year-Specific System Rules ---
 
       // 1. Check if the slot even exists for this year (e.g. 8:30 doesn't exist for Y2-4)
       if (!isSlotValidForYear(day, slotId, year)) {
-        setLoading(false);
+        if (isMounted) setLoading(false);
         Alert.alert('Invalid Time', `${year} classes only start from 9:30 AM.`);
         return;
       }
 
       // 2. Lunch Break Check (ONLY for non-faculty)
       if (userRole !== 'faculty' && IS_LUNCH_SLOT(day, slotId, year)) {
-        setLoading(false);
+        if (isMounted) setLoading(false);
         Alert.alert('System Rule', `This time slot is reserved for ${year} Lunch Break and cannot be edited.`);
         return;
       }
@@ -768,7 +1178,7 @@ const TimetableScreen = () => {
           const slotEndMinutes = parseTimeToMinutes(selectedSlot.timeSlot.endTime);
 
           if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
-            setLoading(false);
+            if (isMounted) setLoading(false);
             Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
             return;
           }
@@ -776,7 +1186,7 @@ const TimetableScreen = () => {
 
         statusDate = todayDateStr;
         statusMarkedAt = new Date().toISOString();
-        statusMarkedBy = auth.currentUser.uid;
+        statusMarkedBy = auth.currentUser?.uid || null;
 
         if (editStatus === 'ARRIVED') {
           arrivalStatus = 'ARRIVED';
@@ -788,11 +1198,22 @@ const TimetableScreen = () => {
       }
 
       // --- PREPARE SLOT DATA ---
+      const normalizedYear = selectedYearId; // year_1
+      const normalizedSem = selectedSemId;   // sem_1
+
       const slotData = {
         id: slotId,
-        subjectName: editSubject.trim(),
-        department: targetDept,
-        year: year,
+        subjectFullName: selectedSubjectObj.fullName || selectedSubjectObj.name || '',
+        subjectName: selectedSubjectObj.fullName || selectedSubjectObj.name || '', // For rendering compatibility
+        subjectShortName: selectedSubjectObj.shortName || '',
+        subjectCode: selectedSubjectObj.code || selectedSubjectObj.subjectCode || '',
+        subjectId: selectedSubjectObj.id,
+        schemeId: selectedSchemeId,
+        departmentId: selectedDeptId,
+        schemeYearId: selectedYearId,
+        semesterId: selectedSemId,
+        year: year,       // "Year 1"
+        department: editDepartment, // Display Name
         day: day,
         slotId: slotId,
         timeSlot: selectedSlot.timeSlot.label,
@@ -805,6 +1226,10 @@ const TimetableScreen = () => {
         statusDate: statusDate,
         statusMarkedBy: statusMarkedBy,
         statusMarkedAt: statusMarkedAt,
+        createdByRole: userRole,
+        facultyId: auth.currentUser?.uid || null,
+        facultyName: facultyName || '',
+        collegeId: userCollegeId || null,
       };
 
       // === SAVE TO FIRESTORE (Both Faculty and Rep) ===
@@ -821,8 +1246,8 @@ const TimetableScreen = () => {
       // --- CONFLICT CHECK (Faculty Only) ---
       if (userRole === 'faculty' && existingData) {
         // Condition: Entry exists, created by a faculty, and NOT by the current user
-        if (existingData.createdByRole === 'faculty' && existingData.facultyId !== auth.currentUser.uid) {
-          setLoading(false);
+        if (existingData.createdByRole === 'faculty' && existingData.facultyId !== auth.currentUser?.uid) {
+          if (isMounted) setLoading(false);
           Alert.alert(
             'Slot Conflict',
             `This slot is already assigned to ${existingData.facultyName || 'another faculty'} for ${existingData.subjectName || 'a subject'}.`
@@ -841,33 +1266,39 @@ const TimetableScreen = () => {
         lastUpdatedAt: new Date().toISOString(),
         // Faculty-specific fields (only add if Faculty)
         ...(userRole === 'faculty' && {
-          facultyId: auth.currentUser.uid,
+          facultyId: auth.currentUser?.uid || null,
           facultyName: facultyName || 'Faculty',
         }),
         // Rep-specific marker
         ...(userRole === 'cr' && {
           isRepPlaceholder: true,
-          createdByRepId: auth.currentUser.uid,
+          createdByRepId: auth.currentUser?.uid || null,
         }),
       };
 
       // Save to GLOBAL path for EVERYONE to see
       await setDoc(docRef, firestoreSlotData);
 
-      setShowEditModal(false);
-      setLoading(false);
-      Alert.alert('Success', userRole === 'cr' ? 'Class added.' : 'Timetable updated successfully.');
+      if (isMounted) {
+        setShowEditModal(false);
+        setLoading(false);
+        Alert.alert('Success', userRole === 'cr' ? 'Class added.' : 'Timetable updated successfully.');
+      }
 
       // Sync local state temporarily if needed, though onSnapshot will catch it
       if (userRole === 'faculty') {
         const updatedTimetable = { ...timetable, [selectedSlot.key]: firestoreSlotData };
-        setTimetable(updatedTimetable);
-        scheduleFacultyNotifications(updatedTimetable, auth.currentUser.uid);
+        if (isMounted) setTimetable(updatedTimetable);
+        if (auth.currentUser?.uid) {
+          scheduleFacultyNotifications(updatedTimetable, auth.currentUser.uid);
+        }
       }
     } catch (error) {
       console.error('? Error saving slot:', error);
-      Alert.alert('Error', 'Failed to save timetable slot.');
-      setLoading(false);
+      if (isMounted) {
+        Alert.alert('Error', 'Failed to save timetable slot.');
+        setLoading(false);
+      }
     }
   };
 
@@ -915,20 +1346,24 @@ const TimetableScreen = () => {
               await deleteDoc(docRef);
 
               // Manual State Update for Instant Feedback
-              setTimetable(prev => {
-                const updated = { ...prev };
-                const key = `${day}-${slotId}`;
-                delete updated[key];
-                return updated;
-              });
+              if (isMounted) {
+                setTimetable(prev => {
+                  const updated = { ...prev };
+                  const key = `${day}-${slotId}`;
+                  delete updated[key];
+                  return updated;
+                });
 
-              setShowEditModal(false);
-              setLoading(false);
-              Alert.alert('Success', 'Entry removed.');
+                setShowEditModal(false);
+                setLoading(false);
+                Alert.alert('Success', 'Entry removed.');
+              }
             } catch (error) {
               console.error('❌ Error deleting slot:', error);
-              Alert.alert('Error', 'Failed to delete slot. Check console for details.');
-              setLoading(false);
+              if (isMounted) {
+                Alert.alert('Error', 'Failed to delete slot. Check console for details.');
+                setLoading(false);
+              }
             }
           },
         },
@@ -960,7 +1395,7 @@ const TimetableScreen = () => {
           const slotEndMinutes = parseTimeToMinutes(timeSlot.endTime);
 
           if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
-            setLoading(false);
+            if (isMounted) setLoading(false);
             Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
             return;
           }
@@ -993,7 +1428,7 @@ const TimetableScreen = () => {
         const slotEndMinutes = parseTimeToMinutes(timeSlot.endTime);
 
         if (currentMinutes < slotStartMinutes || currentMinutes > slotEndMinutes) {
-          setLoading(false);
+          if (isMounted) setLoading(false);
           Alert.alert('Access Denied', 'You can mark status only during the scheduled class time.');
           return;
         }
@@ -1017,16 +1452,20 @@ const TimetableScreen = () => {
         year: year,
         time: timeSlot.label,
         statusMarkedAt: new Date().toISOString(),
-        statusMarkedBy: auth.currentUser.uid
+        statusMarkedBy: auth.currentUser?.uid || null
       }, { merge: true });
 
-      setShowStatusModal(false);
-      setLoading(false);
-      Alert.alert('Success', `Class status set to: ${status}`);
+      if (isMounted) {
+        setShowStatusModal(false);
+        setLoading(false);
+        Alert.alert('Success', `Class status set to: ${status}`);
+      }
     } catch (error) {
       console.error('? Error saving status:', error);
-      Alert.alert('Error', 'Failed to update class status.');
-      setLoading(false);
+      if (isMounted) {
+        Alert.alert('Error', 'Failed to update class status.');
+        setLoading(false);
+      }
     }
   };
 
@@ -1066,6 +1505,12 @@ const TimetableScreen = () => {
                 isLunch && styles.lunchBreakCell
               ]}
               onPress={() => !isLunch && handleSlotPress(day, slot)}
+              onLongPress={() => {
+                if (!isLunch && classData) {
+                  setDetailSubject(classData);
+                  setDetailModalVisible(true);
+                }
+              }}
             >
               {isLunch ? (
                 <Text style={styles.lunchBreakText}>Lunch{'\n'}Break</Text>
@@ -1080,7 +1525,7 @@ const TimetableScreen = () => {
                       )}
                       {classData?.subjectName && (
                         <Text style={styles.cellSubjectDisplay} numberOfLines={2}>
-                          {classData.subjectName}
+                          {classData.subjectShortName || classData.subjectName} {classData.subjectCode ? `/ ${classData.subjectCode}` : ''}
                         </Text>
                       )}
                     </>
@@ -1089,7 +1534,7 @@ const TimetableScreen = () => {
                       {classData?.subjectName && (
                         <>
                           <Text style={styles.cellSubjectDisplayRep} numberOfLines={2}>
-                            {classData.subjectName}
+                            {classData.subjectShortName || classData.subjectName} {classData.subjectCode ? `/ ${classData.subjectCode}` : ''}
                           </Text>
                         </>
                       )}
@@ -1215,16 +1660,47 @@ const TimetableScreen = () => {
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
-        <TouchableOpacity onPress={() => navigation.goBack()}>
+        <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
           <Ionicons name="chevron-back" size={24} color="#0F172A" />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Timetable</Text>
+
+        <View style={styles.headerSelectionContainer}>
+          <Text style={styles.headerTitle}>Timetable</Text>
+          {userRole === 'cr' && (
+            <View style={styles.headerPickers}>
+              {/* Main Screen Department Picker */}
+              <View style={styles.headerPickerWrapper}>
+                <Picker
+                  selectedValue={userDepartment || ""}
+                  onValueChange={(val) => {
+                    lastPickerInteractionTime.current = Date.now();
+                    if (val) setUserDepartment(val);
+                  }}
+                  style={styles.headerPicker}
+                  dropdownIconColor="#3B82F6"
+                >
+                  <Picker.Item label={userDepartment || "Dept"} value={userDepartment || ""} />
+                  {(availableDepartments || []).map(d => (
+                    <Picker.Item key={d.id} label={d.name || d.id} value={d.id} />
+                  ))}
+                </Picker>
+              </View>
+
+              <TouchableOpacity
+                style={styles.headerYearButton}
+                onPress={() => setShowYearDropdown(true)}
+              >
+                <Text style={styles.headerYearText}>{userClass || 'Year'}</Text>
+                <Ionicons name="chevron-down" size={14} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+
         <View style={styles.headerRight}>
-          <Text style={styles.deptBadge}>
-            {userRole === 'faculty'
-              ? 'Faculty'
-              : `${userDepartment || 'DEPT'} - ${userClass || 'YEAR'}`}
-          </Text>
+          <View style={styles.roleBadge}>
+            <Text style={styles.roleBadgeText}>{userRole === 'faculty' ? 'FACULTY' : 'CR'}</Text>
+          </View>
         </View>
       </View>
 
@@ -1346,97 +1822,122 @@ const TimetableScreen = () => {
               keyboardShouldPersistTaps="handled"
               contentContainerStyle={{ paddingBottom: 20 }}
             >
-              <Text style={styles.inputLabel}>Subject Name *</Text>
-              <TextInput
-                style={styles.input}
-                placeholder="e.g., Artificial Intelligence"
-                value={editSubject || ''}
-                onChangeText={setEditSubject}
-                placeholderTextColor="#94A3B8"
-              />
-
-              {/* Picker Section */}
-
-              <Text style={styles.inputLabel}>Department *</Text>
-              <View style={[styles.pickerContainer, userRole === 'cr' && styles.disabledInput]}>
-                {userRole === 'faculty' && availableDepartments.length === 0 ? (
-                  <View style={{ padding: 16 }}>
-                    <Text style={{ color: '#94A3B8' }}>Loading departments...</Text>
-                  </View>
-                ) : (
-                  <Picker
-                    selectedValue={editDepartment !== null && availableDepartments.some(d => d.code === editDepartment) ? editDepartment : ""}
-                    onValueChange={(itemValue) => {
-                      const val = itemValue === "" ? null : itemValue;
-                      setEditDepartment(val);
-                    }}
-                    style={styles.picker}
-                    enabled={userRole === 'faculty'}
-                  >
-                    <Picker.Item label={editDepartment ? "Select Department" : "Select Department"} value="" />
-                    {availableDepartments.map((dept) => (
-                      <Picker.Item key={dept.id} label={safe(dept.name, 'Unknown Dept')} value={dept.code} />
-                    ))}
-                    {/* Fallback to prevent native picker showing 'undefined' if value is set but not in list */}
-                    {editDepartment && !availableDepartments.some(d => d.code === editDepartment) && (
-                      <Picker.Item label={safe(editDepartment, 'Unknown')} value={editDepartment} />
-                    )}
-                  </Picker>
-                )}
+              <Text style={styles.inputLabel}>Scheme *</Text>
+              <View style={styles.pickerContainer}>
+                <Picker
+                  selectedValue={selectedSchemeId || ""}
+                  onValueChange={(val) => {
+                    lastPickerInteractionTime.current = Date.now();
+                    setSelectedSchemeId(val === "" ? null : val);
+                  }}
+                  style={styles.picker}
+                >
+                  <Picker.Item label={availableSchemes.length === 0 ? "No schemes available" : "Select Scheme"} value="" />
+                  {(availableSchemes || []).map((scheme) => (
+                    <Picker.Item key={scheme.id} label={`Scheme ${scheme.id}`} value={scheme.id} />
+                  ))}
+                </Picker>
               </View>
 
-
-              <Text style={styles.inputLabel}>Target Class *</Text>
-              {userRole === 'faculty' ? (
-                <View style={styles.customDropdownContainer}>
-                  <TouchableOpacity
-                    style={styles.customPickerButton}
-                    onPress={() => setShowYearDropdown(!showYearDropdown)}
-                    disabled={userRole !== 'faculty'}
-                  >
-                    <Text style={styles.customPickerText}>
-                      {editClass || 'Year 1'}
-                    </Text>
-                    <Ionicons name="chevron-down" size={20} color="#64748B" />
-                  </TouchableOpacity>
-
-                  {showYearDropdown && (
-                    <View style={styles.dropdownList}>
-                      {YEAR_OPTIONS.map((year) => (
-                        <TouchableOpacity
-                          key={year}
-                          style={[
-                            styles.dropdownItem,
-                            editClass === year && styles.dropdownItemSelected
-                          ]}
-                          onPress={() => {
-                            setEditClass(year);
-                            setShowYearDropdown(false);
-                          }}
-                        >
-                          <Text style={[
-                            styles.dropdownItemText,
-                            editClass === year && styles.dropdownItemTextSelected
-                          ]}>
-                            {year}
-                          </Text>
-                          {editClass === year && (
-                            <Ionicons name="checkmark" size={20} color="#2563EB" />
-                          )}
-                        </TouchableOpacity>
+              {selectedSchemeId && (
+                <>
+                  <Text style={styles.inputLabel}>Department *</Text>
+                  <View style={styles.pickerContainer}>
+                    <Picker
+                      selectedValue={selectedDeptId || ""}
+                      onValueChange={(val) => {
+                        lastPickerInteractionTime.current = Date.now();
+                        setSelectedDeptId(val === "" ? null : val);
+                        if (availableDepartments && availableDepartments.length > 0) {
+                          const dept = availableDepartments.find(d => d.id === val);
+                          setEditDepartment(dept ? dept.name : null);
+                        }
+                      }}
+                      style={styles.picker}
+                    >
+                      <Picker.Item label={loadingDepts ? "Loading Departments..." : (availableDepartments.length === 0 ? "No departments available" : "Select Department")} value="" />
+                      {(availableDepartments || []).map((dept) => (
+                        <Picker.Item key={dept.id} label={dept.name || dept.id} value={dept.id} />
                       ))}
-                    </View>
-                  )}
-                </View>
-              ) : (
-                <View style={[styles.pickerContainer, styles.disabledInput]}>
-                  <View style={styles.customPickerButton}>
-                    <Text style={styles.customPickerText}>
-                      {editClass || userClass || 'N/A'}
-                    </Text>
+                    </Picker>
                   </View>
-                </View>
+                </>
               )}
+
+              {selectedDeptId && (
+                <>
+                  <Text style={styles.inputLabel}>Year *</Text>
+                  <View style={styles.pickerContainer}>
+                    <Picker
+                      selectedValue={selectedYearId || ""}
+                      onValueChange={(val) => {
+                        lastPickerInteractionTime.current = Date.now();
+                        setSelectedYearId(val === "" ? null : val);
+                        if (val && typeof val === 'string') {
+                          const num = val.replace('year_', '');
+                          setEditClass(`Year ${num}`);
+                        }
+                      }}
+                      style={styles.picker}
+                    >
+                      <Picker.Item label={availableYearsForScheme.length === 0 ? "No years found" : "Select Year"} value="" />
+                      {(availableYearsForScheme || []).map((year) => (
+                        <Picker.Item key={year.id} label={(year.label || year.id || '').replace('year_', 'Year ')} value={year.id} />
+                      ))}
+                    </Picker>
+                  </View>
+                </>
+              )}
+
+              {selectedYearId && (
+                <>
+                  <Text style={styles.inputLabel}>Semester *</Text>
+                  <View style={styles.pickerContainer}>
+                    <Picker
+                      selectedValue={selectedSemId || ""}
+                      onValueChange={(val) => {
+                        lastPickerInteractionTime.current = Date.now();
+                        setSelectedSemId(val === "" ? null : val);
+                      }}
+                      style={styles.picker}
+                    >
+                      <Picker.Item label={availableSemesters.length === 0 ? "No semesters found" : "Select Semester"} value="" />
+                      {(availableSemesters || []).map((sem) => (
+                        <Picker.Item key={sem.id} label={(sem.label || sem.id || '').replace('sem_', 'Semester ')} value={sem.id} />
+                      ))}
+                    </Picker>
+                  </View>
+                </>
+              )}
+
+              {selectedSemId && (
+                <>
+                  <Text style={styles.inputLabel}>Subject *</Text>
+                  <View style={styles.pickerContainer}>
+                    <Picker
+                      selectedValue={selectedSubjectObj?.id || ""}
+                      onValueChange={(val) => {
+                        lastPickerInteractionTime.current = Date.now();
+                        if (availableSubjects && availableSubjects.length > 0) {
+                          const sub = availableSubjects.find(s => s.id === val);
+                          setSelectedSubjectObj(sub || null);
+                        }
+                      }}
+                      style={styles.picker}
+                    >
+                      <Picker.Item label={availableSubjects.length === 0 ? "No subjects available" : "Select Subject"} value="" />
+                      {(availableSubjects || []).map((sub) => (
+                        <Picker.Item
+                          key={sub.id}
+                          label={`${sub.fullName || sub.name || sub.id} (${sub.shortName || sub.code || sub.subjectCode || sub.id})`}
+                          value={sub.id}
+                        />
+                      ))}
+                    </Picker>
+                  </View>
+                </>
+              )}
+
 
               <View style={styles.timeRow}>
                 <View style={{ flex: 1 }}>
@@ -1534,10 +2035,10 @@ const TimetableScreen = () => {
               <TouchableOpacity
                 style={[
                   styles.submitButton,
-                  (!editSubject?.trim() || !editClass || !editDepartment) && { backgroundColor: '#94A3B8' }
+                  (!selectedSubjectObj || !selectedSchemeId || !selectedDeptId || !selectedYearId || !selectedSemId) && { backgroundColor: '#94A3B8' }
                 ]}
                 onPress={() => handleSaveSlot()}
-                disabled={!editSubject?.trim() || !editClass || !editDepartment}
+                disabled={!selectedSubjectObj || !selectedSchemeId || !selectedDeptId || !selectedYearId || !selectedSemId}
               >
                 <Text style={styles.submitButtonText}>Confirm & Save</Text>
               </TouchableOpacity>
@@ -1552,6 +2053,68 @@ const TimetableScreen = () => {
           </View>
         </View>
       </Modal>
+
+      {/* Subject Details Modal (Interaction Popup) */}
+      <Modal visible={detailModalVisible} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalContent, { paddingBottom: 30 }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Subject Details</Text>
+              <TouchableOpacity onPress={() => setDetailModalVisible(false)}>
+                <Ionicons name="close-circle" size={32} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.statusInfo}>
+              <Text style={styles.inputLabel}>Full Name</Text>
+              <Text style={styles.statusInfoHeader}>{detailSubject?.subjectFullName || detailSubject?.subjectName || 'N/A'}</Text>
+
+              <Text style={styles.inputLabel}>Subject Code</Text>
+              <Text style={styles.statusInfoSub}>{detailSubject?.subjectCode || 'No Code'}</Text>
+
+              <Text style={styles.inputLabel}>Year & Department</Text>
+              <Text style={styles.statusInfoSub}>{detailSubject?.year} - {detailSubject?.department}</Text>
+
+              <Text style={styles.inputLabel}>Faculty</Text>
+              <Text style={styles.statusInfoSub}>{detailSubject?.facultyName || 'Unknown'}</Text>
+            </View>
+
+            {detailSubject?.facultyId && auth.currentUser?.uid && detailSubject.facultyId === auth.currentUser.uid && (
+              <TouchableOpacity
+                style={styles.submitButton}
+                onPress={() => {
+                  setDetailModalVisible(false);
+                  handleEditSlot({
+                    day: detailSubject.day,
+                    timeSlot: getTimeSlotsForDay(detailSubject.day, detailSubject.year).find(s => s.id === detailSubject.slotId),
+                    key: `${detailSubject.day}-${detailSubject.slotId}`
+                  });
+                }}
+              >
+                <Text style={styles.submitButtonText}>Edit This Slot</Text>
+              </TouchableOpacity>
+            )}
+
+            {(userRole === 'cr') && (
+              <TouchableOpacity
+                style={styles.submitButton}
+                onPress={() => {
+                  setDetailModalVisible(false);
+                  setSelectedSlot({
+                    day: detailSubject.day,
+                    timeSlot: getTimeSlotsForDay(detailSubject.day, detailSubject.year).find(s => s.id === detailSubject.slotId),
+                    entry: detailSubject,
+                    key: `${detailSubject.day}-${detailSubject.slotId}`
+                  });
+                  setShowStatusModal(true);
+                }}
+              >
+                <Text style={styles.submitButtonText}>Mark Class Status</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -1562,20 +2125,76 @@ const styles = StyleSheet.create({
     backgroundColor: '#F8FAFC',
   },
   header: {
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 18,
-    paddingHorizontal: 20,
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14, // Increased padding
+    backgroundColor: '#FFFFFF',
     borderBottomWidth: 1,
     borderBottomColor: '#E2E8F0',
-    elevation: 4,
-    shadowColor: '#64748B',
-    shadowOffset: { width: 0, height: 4 },
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.1,
-    shadowRadius: 12,
+    shadowRadius: 3,
   },
+  headerSelectionContainer: {
+    flex: 1,
+    marginLeft: 10,
+  },
+  headerPickers: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 2,
+  },
+  headerPickerWrapper: {
+    height: 30,
+    width: 120,
+    justifyContent: 'center',
+    backgroundColor: '#F1F5F9',
+    borderRadius: 6,
+    marginRight: 8,
+    overflow: 'hidden',
+  },
+  headerPicker: {
+    height: 40,
+    width: 140,
+    transform: [{ scale: 0.8 }, { translateX: -10 }],
+    color: '#0F172A',
+  },
+  headerYearButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F1F5F9',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  headerYearText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#0F172A',
+    marginRight: 4,
+  },
+  roleBadge: {
+    backgroundColor: '#3B82F6',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+  },
+  roleBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  backButton: {
+    padding: 8, // Increased hit area
+    marginRight: 4,
+  },
+  shadowOffset: { width: 0, height: 4 },
+  shadowOpacity: 0.1,
+  shadowRadius: 12,
   headerTitle: {
     fontSize: 22,
     fontWeight: '800',

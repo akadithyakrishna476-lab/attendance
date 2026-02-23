@@ -73,12 +73,12 @@
                     "order": "ASCENDING"
                 },
                 {
-                    "fieldPath": "facultyId",
+                    "fieldPath": "department",
                     "order": "ASCENDING"
                 },
                 {
                     "fieldPath": "timestamp",
-                    "order": "ASCENDING"
+                    "order": "DESCENDING"
                 }
             ]
         },
@@ -107,6 +107,20 @@
                 {
                     "fieldPath": "isRepresentative",
                     "order": "ASCENDING"
+                }
+            ]
+        },
+        {
+            "collection": "announcements",
+            "queryScope": "COLLECTION",
+            "fields": [
+                {
+                    "fieldPath": "facultyUid",
+                    "order": "ASCENDING"
+                },
+                {
+                    "fieldPath": "createdAt",
+                    "order": "DESCENDING"
                 }
             ]
         }

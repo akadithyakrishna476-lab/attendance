@@ -22,13 +22,24 @@ export const fetchUserRole = async (userId, userEmail = null) => {
       const userDoc = await getDoc(doc(db, 'users', userId));
       if (userDoc.exists()) {
         const userData = userDoc.data();
-        role = normalizeRole(userData.role);
+        let rawRole = normalizeRole(userData.role);
+
+        // SANITIZE: Handle corruption where a path was saved as a role
+        role = rawRole.includes('/') ? rawRole.split('/')[0] : rawRole;
+
+        // Normalize common variants to canonical forms
+        if (role.startsWith('faculty') || role === 'teacher' || role === 'staff') role = 'faculty';
+        if (role.startsWith('class_representative') || role.startsWith('classrepre') ||
+          role.startsWith('cr') || role.startsWith('rep') || role === 'representative') {
+          role = 'cr';
+        }
+
         source = 'users';
-        console.log(`Found user role in users collection: ${role}`);
+        console.log(`[authHelpers] Found canonical role in users: ${role} (raw: ${rawRole})`);
         return { role, source };
       }
     } catch (e) {
-      console.warn('Error fetching from users collection:', e);
+      console.warn('[authHelpers] Error fetching from users collection:', e);
     }
 
     if (!role) {
@@ -37,11 +48,15 @@ export const fetchUserRole = async (userId, userEmail = null) => {
         if (crDoc.exists()) {
           const crData = crDoc.data();
           role = normalizeRole(crData.role);
+          // Canonicalize for CRs as well
+          if (role.startsWith('class') || role.startsWith('cr') || role.startsWith('rep')) role = 'cr';
+
           source = 'classRepresentatives';
-          console.log(`Found user role in classRepresentatives collection: ${role}`);
+          console.log(`[authHelpers] Found role in classRepresentatives: ${role}`);
+          return { role, source };
         }
       } catch (e) {
-        console.warn('Error fetching from classRepresentatives collection:', e);
+        console.warn('[authHelpers] Error fetching from classRepresentatives collection:', e);
       }
     }
   }

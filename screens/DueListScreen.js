@@ -239,10 +239,13 @@ const DueListScreen = () => {
         loadUserStatus();
     }, []);
 
+    const [errorMsg, setErrorMsg] = useState(null);
+
     const loadUserStatus = async () => {
         try {
             const user = auth.currentUser;
             if (!user) {
+                setErrorMsg('Please login to view dues.');
                 setLoading(false);
                 return;
             }
@@ -260,7 +263,7 @@ const DueListScreen = () => {
 
                     // CORRECT FLOW: Find Class Rep whose facultyId matches this advisor's facultyId
                     try {
-                        console.log('[DueList] ðŸ” Step 1: Looking for Class Rep with facultyId =', facultyId);
+                        console.log('[DueList] 🔍 Step 1: Looking for Class Rep with facultyId =', facultyId);
 
                         // We need to search across all years and departments
                         // Let's try the common years first
@@ -278,7 +281,7 @@ const DueListScreen = () => {
 
                                     if (!snapshot.empty) {
                                         const crData = snapshot.docs[0].data();
-                                        console.log('[DueList] âœ… Found Class Rep:', { year, dept, crData });
+                                        console.log('[DueList] ✅ Found Class Rep:', { year, dept, crData });
                                         foundCRData = crData;
                                         break;
                                     }
@@ -294,7 +297,7 @@ const DueListScreen = () => {
                             const joiningYear = foundCRData.joiningYear;
                             const departmentId = foundCRData.departmentId;
 
-                            console.log('[DueList] ðŸ“‹ Step 2: From Class Rep Document:', { joiningYear, departmentId });
+                            console.log('[DueList] 📝 Step 2: From Class Rep Document:', { joiningYear, departmentId });
 
                             if (joiningYear && departmentId) {
                                 setAdvisorJoiningYear(joiningYear);
@@ -305,7 +308,7 @@ const DueListScreen = () => {
                                 return;
                             }
                         } else {
-                            console.log('[DueList] âš ï¸ No Class Rep found with this facultyId');
+                            console.log('[DueList] ⚠️ No Class Rep found with this facultyId');
                         }
                     } catch (e) {
                         console.warn('[DueList] Error querying classrepresentative:', e);
@@ -322,7 +325,7 @@ const DueListScreen = () => {
                                 const joiningYear = reps[0].joiningYear;
                                 const departmentId = reps[0].departmentId;
 
-                                console.log('[DueList] ðŸ“‹ Fallback from staffAdvisors:', { joiningYear, departmentId });
+                                console.log('[DueList] 📝 Fallback from staffAdvisors:', { joiningYear, departmentId });
 
                                 if (joiningYear && departmentId) {
                                     setAdvisorJoiningYear(joiningYear);
@@ -346,8 +349,8 @@ const DueListScreen = () => {
                     setupSubscriptions(dept, batchYear);
                     fetchStudents(batchYear, dept);
                 } else {
-                    Alert.alert('Access Denied', 'Only Staff Advisors can access this page.');
-                    router.back();
+                    setErrorMsg('Only Staff Advisors can access this page.');
+                    setLoading(false);
                 }
             } else {
                 // Class Rep flow: resolve advisorId from classrepresentative collection
@@ -372,7 +375,7 @@ const DueListScreen = () => {
 
                                 if (!snapshot.empty) {
                                     foundCRData = snapshot.docs[0].data();
-                                    console.log('[DueList] âœ… Class Rep found for dues lookup:', { year, dept, foundCRData });
+                                    console.log('[DueList] ✅ Class Rep found for dues lookup:', { year, dept, foundCRData });
                                     break;
                                 }
                             } catch (e) {
@@ -390,7 +393,7 @@ const DueListScreen = () => {
                         const advisors = await getBatchAdvisors(joiningYear, departmentId, foundCRData.departmentName || '');
 
                         if (advisors.length === 0) {
-                            Alert.alert('Not Connected', 'Your account is not linked to a Staff Advisor yet.');
+                            setErrorMsg('Your account is not linked to a Staff Advisor yet.');
                             setLoading(false);
                             return;
                         }
@@ -421,7 +424,7 @@ const DueListScreen = () => {
 
                     const advisorId = data.linkedStaffAdvisorId;
                     if (!advisorId) {
-                        Alert.alert('Not Connected', 'Your account is not linked to a Staff Advisor yet.');
+                        setErrorMsg('Your account is not linked to a Staff Advisor yet.');
                         setLoading(false);
                         return;
                     }
@@ -433,11 +436,13 @@ const DueListScreen = () => {
                     setupSubscriptions(dept, batchYear);
                     fetchStudents(batchYear, dept);
                 } else {
+                    setErrorMsg('User profile not found.');
                     setLoading(false);
                 }
             }
         } catch (error) {
             console.error('Error loading role:', error);
+            setErrorMsg('An error occurred while loading your profile.');
             setLoading(false);
         }
     };
@@ -721,6 +726,22 @@ const DueListScreen = () => {
                 <ActivityIndicator size="large" color="#16a085" />
                 <Text style={styles.loadingText}>Loading Dues...</Text>
             </View>
+        );
+    }
+
+    if (errorMsg) {
+        return (
+            <SafeAreaView style={styles.centerContainer}>
+                <Ionicons name="alert-circle-outline" size={80} color="#e74c3c" />
+                <Text style={[styles.loadingText, { color: '#2c3e50', fontWeight: 'bold', fontSize: 18, marginTop: 20 }]}>Access Denied</Text>
+                <Text style={[styles.loadingText, { textAlign: 'center', paddingHorizontal: 40, marginTop: 10 }]}>{errorMsg}</Text>
+                <TouchableOpacity
+                    onPress={() => router.back()}
+                    style={[styles.createTaskButton, { marginTop: 30, backgroundColor: '#16a085', paddingHorizontal: 30 }]}
+                >
+                    <Text style={styles.createTaskButtonText}>Go Back</Text>
+                </TouchableOpacity>
+            </SafeAreaView>
         );
     }
 

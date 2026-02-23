@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { signOut } from 'firebase/auth';
 import { collection, collectionGroup, doc, getDoc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -26,6 +26,7 @@ const CRDashboard = () => {
   const [tasks, setTasks] = useState([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const taskUnsubRef = useRef(null); // Track active task listener for cleanup
 
   useEffect(() => {
     const init = async () => {
@@ -38,68 +39,94 @@ const CRDashboard = () => {
   // Refresh CR profile and advisor details every time the screen is revisited
   useFocusEffect(
     useCallback(() => {
+      let isMounted = true;
       const refreshAll = async () => {
         const authUid = auth.currentUser?.uid || await AsyncStorage.getItem('authUid');
         if (authUid) {
           const updatedProfile = await syncCRProfileWithFirestore(authUid);
-          await fetchAdvisorDetails(authUid, updatedProfile);
-          if (updatedProfile) {
-            setupTasksSubscription(updatedProfile.departmentId || updatedProfile.departmentName, updatedProfile.joiningYear, updatedProfile.departmentName);
+          if (!isMounted) return;
+
+          await fetchAdvisorDetails(authUid, updatedProfile, isMounted);
+          if (updatedProfile && isMounted) {
+            // Task subscription is handled outside fetchAdvisorDetails to avoid duplicates
+            if (taskUnsubRef.current) {
+              taskUnsubRef.current();
+              taskUnsubRef.current = null;
+            }
+            const unsub = setupTasksSubscription(
+              updatedProfile.departmentId || updatedProfile.departmentName,
+              updatedProfile.joiningYear,
+              updatedProfile.departmentName
+            );
+            if (unsub) taskUnsubRef.current = unsub;
           }
         }
       };
       refreshAll();
+
+      // Cleanup: unsubscribe task listener when screen loses focus
+      return () => {
+        isMounted = false;
+        if (taskUnsubRef.current) {
+          taskUnsubRef.current();
+          taskUnsubRef.current = null;
+        }
+      };
     }, [])
   );
 
-  const fetchAdvisorDetails = async (uid, currentProfile) => {
+  const fetchAdvisorDetails = async (uid, currentProfile, isMounted) => {
     try {
-      // Robust lookup pattern from DueList
-      const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
-      const departments = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AIDS'];
-      const currentEmail = auth.currentUser?.email?.toLowerCase().trim();
+      // 1. Resolve CR Profile
+      let foundCRData = currentProfile;
 
-      let foundCRData = null;
-      for (const y of years) {
-        for (const d of departments) {
-          try {
-            const crRef = collection(db, 'classrepresentative', y, `department_${d}`);
-            let snapshot = await getDocs(query(crRef, where('authUid', '==', uid)));
-            if (snapshot.empty && currentEmail) {
-              snapshot = await getDocs(query(crRef, where('email', '==', currentEmail)));
-            }
-            if (!snapshot.empty) {
-              foundCRData = snapshot.docs[0].data();
-              console.log(`[CRDashboard] Found authoritative Rep link in ${y}/${d}`);
-              break;
-            }
-          } catch (e) { continue; }
+      // If profile doesn't have required info, attempt scan
+      if (!foundCRData?.joiningYear || !foundCRData?.departmentId) {
+        const cacheKey = `advisorMapping_${uid}`;
+        const cachedMapping = await AsyncStorage.getItem(cacheKey);
+        if (cachedMapping) {
+          const mapping = JSON.parse(cachedMapping);
+          const snap = await getDoc(doc(db, mapping.path, uid));
+          if (snap.exists()) foundCRData = snap.data();
         }
-        if (foundCRData) break;
       }
 
-      if (foundCRData) {
-        const joiningYear = foundCRData.joiningYear || foundCRData.year;
-        const departmentId = foundCRData.departmentId || foundCRData.departmentName || foundCRData.department;
-        const departmentNameStr = foundCRData.departmentName || foundCRData.department || '';
+      if (foundCRData && isMounted) {
+        const rawYear = foundCRData.joiningYear || foundCRData.year || '';
+        const targetYearStr = rawYear.toString().replace(/[^0-9]/g, '');
+        const deptId = foundCRData.departmentId || foundCRData.departmentCode || foundCRData.department;
+        const deptName = foundCRData.departmentName || foundCRData.department || '';
 
-        const advisors = await getBatchAdvisors(joiningYear, departmentId, departmentNameStr);
-        if (advisors.length > 0) {
-          const adNames = advisors.map(a => a.name).join(', ');
+        // 2. Resolve Advisors from staffAdvisors via helper (Centralized Logic)
+        const advisors = await getBatchAdvisors(targetYearStr, deptId, uid, deptName);
+        console.log(`[CRDashboard] Found ${advisors.length} advisors matching UID: ${uid} for year=${targetYearStr}`);
+
+        // Deduplicate and process results
+        const uniqueAdvisors = [];
+        const seenIds = new Set();
+        advisors.forEach(a => {
+          if (!seenIds.has(a.id)) {
+            seenIds.add(a.id);
+            uniqueAdvisors.push(a);
+          }
+        });
+
+        if (isMounted) {
+          const adNames = uniqueAdvisors
+            .map(a => (a.name || a.advisorName || '').replace(/,+$/, '').trim())
+            .filter(Boolean)
+            .join(', ');
+
           setCRData(prev => {
-            const newData = { ...prev, advisorName: adNames, advisors: advisors };
+            const newData = {
+              ...prev,
+              advisorName: adNames || 'Not assigned', // strictly using dynamic query result
+              advisors: uniqueAdvisors
+            };
             AsyncStorage.setItem('crData', JSON.stringify(newData)).catch(() => { });
             return newData;
           });
-
-          setupTasksSubscription(departmentId, joiningYear, departmentNameStr);
-          return;
         }
-      }
-
-      // Fallback to basic profile sync if lookup fails
-      if (currentProfile) {
-        await syncWithAdvisor(currentProfile);
       }
     } catch (error) {
       console.error('❌ Error in fetchAdvisorDetails:', error);
@@ -128,7 +155,8 @@ const CRDashboard = () => {
       }
 
       if (currentData) {
-        await syncWithAdvisor(currentData);
+        // fetchAdvisorDetails already handles the logic robustly
+        console.log('[CRDashboard] Initial load sequence complete');
       }
     } catch (error) {
       console.error('Error loading CR data:', error);
@@ -180,7 +208,7 @@ const CRDashboard = () => {
           name: userData.name,
           email: email,
           currentYear: liveCurrentYear,
-          joiningYear: liveJoiningYear || 2023,
+          joiningYear: liveJoiningYear,
           departmentId: userData.departmentId || userData.departmentCode,
           departmentName: liveDeptName,
           studentId: userData.studentId || userData.linkedStudentId,
@@ -207,24 +235,7 @@ const CRDashboard = () => {
     }
   };
 
-  const syncWithAdvisor = async (crProfile) => {
-    if (!crProfile || (!crProfile.joiningYear && !crProfile.currentYear) || !crProfile.departmentId) return;
-
-    try {
-      const { joiningYear, departmentId, studentId, name, departmentName } = crProfile;
-      const targetYearStr = (parseInt(joiningYear) || joiningYear)?.toString();
-      const deptCode = (departmentId || '').toUpperCase().trim();
-      const deptNameStr = (departmentName || '').toUpperCase().trim();
-
-      const advisors = await getBatchAdvisors(joiningYear, departmentId, departmentName);
-      if (advisors.length > 0) {
-        const adNames = advisors.map(a => a.name).join(', ');
-        setCRData(prev => ({ ...prev, advisorName: adNames, advisors: advisors }));
-      }
-    } catch (e) {
-      console.error('[CRDashboard] Advisor sync error:', e);
-    }
-  };
+  // Consolidated into fetchAdvisorDetails
 
   const fetchCurrentYearFromFirestore = async (studentId, departmentId) => {
     if (!studentId || !departmentId) return;
@@ -291,40 +302,64 @@ const CRDashboard = () => {
   };
 
   useEffect(() => {
+    let isMounted = true;
     const user = auth.currentUser;
     if (!user || !crData?.currentYear) return undefined;
 
     const userYearStr = normalizeYear(crData.currentYear);
 
+    // Query scoped to this user's UID to avoid reading all notifications
     const q = query(
       collection(db, 'notifications'),
-      where('read', '==', false)
+      where('read', '==', false),
+      where('recipientUid', '==', user.uid)
     );
 
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const unread = snap.docs.filter((d) => {
-        const data = d.data();
+    // Also listen for broadcast notifications (recipient = 'all' or role = 'rep')
+    const qBroadcast = query(
+      collection(db, 'notifications'),
+      where('read', '==', false),
+      where('recipient', '==', 'all')
+    );
 
-        // Role match
-        const recipientRoleCanonical = getCanonicalRole(data.recipientRole);
-        if (recipientRoleCanonical !== 'rep' && data.recipient !== 'all') return false;
+    let unreadDirect = [];
+    let unreadBroadcast = [];
 
-        // Year match
-        const notificationYearStr = normalizeYear(data.targetYear);
-        if (notificationYearStr && notificationYearStr !== 'all' && notificationYearStr !== userYearStr) {
-          return false;
+    const updateCount = () => {
+      if (!isMounted) return;
+      // Merge and de-duplicate by doc ID
+      const allIds = new Set();
+      let count = 0;
+      [...unreadDirect, ...unreadBroadcast].forEach(d => {
+        if (!allIds.has(d.id)) {
+          allIds.add(d.id);
+          const data = d.data ? d.data() : d;
+          // Year match check
+          const notificationYearStr = normalizeYear(data.targetYear);
+          if (notificationYearStr && notificationYearStr !== 'all' && notificationYearStr !== userYearStr) return;
+          // Deletion check
+          if (data.deletedByUids?.includes(user.uid)) return;
+          count++;
         }
-
-        // Deletion check
-        if (data.deletedByUids && Array.isArray(data.deletedByUids) && data.deletedByUids.includes(user.uid)) {
-          return false;
-        }
-        return true;
       });
-      setUnreadCount(unread.length);
-    });
+      setUnreadCount(count);
+    };
 
-    return () => unsubscribe();
+    const unsubDirect = onSnapshot(q, (snap) => {
+      unreadDirect = snap.docs;
+      updateCount();
+    }, (err) => console.warn('Direct notification error:', err));
+
+    const unsubBroadcast = onSnapshot(qBroadcast, (snap) => {
+      unreadBroadcast = snap.docs;
+      updateCount();
+    }, (err) => console.warn('Broadcast notification error:', err));
+
+    return () => {
+      isMounted = false;
+      unsubDirect();
+      unsubBroadcast();
+    };
   }, [crData?.currentYear]);
 
   const handleLogout = () => {
@@ -343,7 +378,7 @@ const CRDashboard = () => {
   };
 
   const menuItems = [
-    { title: 'Attendance', icon: 'checkbox', color: '#2f6f44', screen: '/attendance-management', description: 'Mark attendance' },
+    { title: 'Attendance', icon: 'checkbox', color: '#2f6f44', screen: '/mark-attendance', description: 'Mark attendance' },
     { title: 'Timetable', icon: 'calendar', color: '#5b3f72', screen: '/timetable', description: 'View class schedule' },
     { title: 'Announcements', icon: 'megaphone', color: '#b56a2b', screen: { pathname: '/send-announcement', params: { mode: 'view' } }, description: 'View announcements' },
     { title: 'To-Do List', icon: 'checkmark-circle', color: '#16a085', screen: '/todo-list', description: 'Manage tasks' },
@@ -402,9 +437,12 @@ const CRDashboard = () => {
                 <Ionicons name="business-outline" size={16} color="#7f8c8d" />
                 <Text style={styles.detailText}>Dept: {crData.departmentName || crData.departmentId}</Text>
               </View>
-              <View style={styles.detailRow}>
-                <Ionicons name="person-outline" size={16} color="#7f8c8d" />
-                <Text style={styles.detailText}>Advisor: {crData.advisorName || 'Not assigned'}</Text>
+              <View style={[styles.detailRow, { alignItems: 'flex-start' }]}>
+                <Ionicons name="person-outline" size={16} color="#7f8c8d" style={{ marginTop: 2 }} />
+                <Text style={styles.detailText}>
+                  {crData.advisors?.length > 1 ? 'Advisors: ' : 'Advisor: '}
+                  {crData.advisorName || 'Not assigned'}
+                </Text>
               </View>
             </View>
           </View>

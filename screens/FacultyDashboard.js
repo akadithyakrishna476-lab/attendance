@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
 import { sendPasswordResetEmail, signOut } from 'firebase/auth';
-import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
 import {
   Alert,
@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { startFacultyNotificationListener, stopFacultyNotificationListener } from '../utils/facultyNotificationService';
+import firestoreCache from '../utils/firestoreCache';
 import { addNotificationReceivedListener, addNotificationResponseReceivedListener, recordPeriodNotification } from '../utils/notificationHelper';
 
 const menuItems = [
@@ -66,6 +67,14 @@ const menuItems = [
     description: 'Assign tasks to students',
     screen: 'FacultyTaskAssignment',
   },
+  {
+    id: '8',
+    title: 'Attendance',
+    icon: 'checkmark-done',
+    color: '#27ae60',
+    description: 'Verify & lock attendance',
+    screen: 'AttendanceManagement',
+  },
 ];
 
 const FacultyDashboard = () => {
@@ -105,45 +114,37 @@ const FacultyDashboard = () => {
 
   // Load full profile from Firestore and populate header/profile fields
   const loadFacultyData = async () => {
+    let isMounted = true;
     try {
       const currentUser = auth.currentUser;
-      if (!currentUser) {
-        console.warn('No authenticated user found');
-        return;
-      }
-      const ref = doc(db, 'faculty', currentUser.uid);
-      const snap = await getDoc(ref);
-      if (snap && snap.exists()) {
-        const data = snap.data();
+      if (!currentUser) return;
+
+      // Use firestoreCache for stale-while-revalidate loading
+      await firestoreCache.getDocCached('faculty', currentUser.uid, (data) => {
+        if (!isMounted) return;
         setProfileData({
-          name: data.name || currentUser.displayName || '',
+          name: data.name || '',
           mobile: data.mobile || '',
           designation: data.designation || '',
           college: data.college || '',
           department: data.department || '',
         });
-        setUserName(data.name || currentUser.displayName || currentUser.email?.split('@')[0] || 'Faculty');
+        setUserName(data.name || currentUser.displayName || 'Faculty');
         setFacultyData(data);
         setIsStaffAdvisor(!!data.isStaffAdvisor);
-      } else {
-        // Fallback to displayName/email
-        setUserName(currentUser.displayName || currentUser.email?.split('@')[0] || 'Faculty');
-      }
+      }, 'facultyProfile');
+
     } catch (error) {
-      if (error.code === 'permission-denied') {
-        console.error('Permission denied when loading faculty data:', error);
-      } else if (error.message?.includes('offline')) {
-        console.warn('Firestore offline when loading faculty data. Data will retry automatically.');
-      } else {
-        console.error('Error loading faculty data:', error);
-      }
+      console.error('Error loading faculty data:', error);
     }
+    return () => { isMounted = false; };
   };
 
   // Notifications are disabled in Expo Go (SDK 53+)
   // Push notifications will be available in a development build
   // Handle Personalized Class Notifications
   useEffect(() => {
+    let isMounted = true;
     const user = auth.currentUser;
     if (!user) return;
 
@@ -156,21 +157,24 @@ const FacultyDashboard = () => {
 
     // Record to Firestore when notification triggers in foreground
     addNotificationReceivedListener(notification => {
+      if (!isMounted) return;
       const data = notification.request.content.data;
       if (data && data.slotId) {
-        recordPeriodNotification(data);
+        recordPeriodNotification(data).catch(() => { });
       }
-    }).then(u => { unsubNotify = u; });
+    }).then(u => { if (isMounted) unsubNotify = u; });
 
     // Record to Firestore when user clicks a notification (from background)
     addNotificationResponseReceivedListener(response => {
+      if (!isMounted) return;
       const data = response.notification.request.content.data;
       if (data && data.slotId) {
-        recordPeriodNotification(data);
+        recordPeriodNotification(data).catch(() => { });
       }
-    }).then(u => { unsubResponse = u; });
+    }).then(u => { if (isMounted) unsubResponse = u; });
 
     return () => {
+      isMounted = false;
       if (unsubListener) stopFacultyNotificationListener();
       if (unsubNotify) unsubNotify.remove();
       if (unsubResponse) unsubResponse.remove();
@@ -179,6 +183,7 @@ const FacultyDashboard = () => {
 
   // Listen for unread notifications count
   useEffect(() => {
+    let isMounted = true;
     const user = auth.currentUser;
     if (!user) return;
 
@@ -189,10 +194,15 @@ const FacultyDashboard = () => {
     );
 
     const unsub = onSnapshot(q, (snapshot) => {
-      setUnreadCount(snapshot.docs.length);
-    });
+      if (isMounted) {
+        setUnreadCount(snapshot.docs.length);
+      }
+    }, (err) => console.warn('Notification listener error:', err));
 
-    return unsub;
+    return () => {
+      isMounted = false;
+      unsub();
+    };
   }, []);
 
 
@@ -236,6 +246,19 @@ const FacultyDashboard = () => {
       FacultyTaskAssignment: 'faculty-task-assignment',
     };
     const path = map[screen] || screen.toLowerCase();
+
+    // Add default params for AttendanceManagement if needed
+    if (screen === 'AttendanceManagement') {
+      router.push({
+        pathname: '/attendance-management',
+        params: {
+          dept: facultyData?.department || '',
+          year: facultyData?.advisorJoiningYear || 'all'
+        }
+      });
+      return;
+    }
+
     router.push(`/${path}`);
   };
 

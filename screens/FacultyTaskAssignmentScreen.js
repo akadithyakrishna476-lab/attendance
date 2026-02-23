@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
-import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { addDoc, collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
@@ -45,72 +45,38 @@ const FacultyTaskAssignmentScreen = () => {
     const [editingTask, setEditingTask] = useState(null);
     const [userRole, setUserRole] = useState(null);
 
-    const scrollRef = useRef(null);
     const scrollAnim = useRef(new Animated.Value(0)).current;
+    const taskUnsubRef = useRef(null);
 
     useEffect(() => {
-        loadFacultyData();
-        const currentYear = getCurrentAcademicYear();
-        setAcademicYear(currentYear);
-        AsyncStorage.getItem('faculty_task_year').then(y => {
-            if (y) setSelectedYear(parseInt(y, 10));
-        }).catch(e => console.error('Error loading year', e));
+        let isMounted = true;
+        const init = async () => {
+            const year = await getCurrentAcademicYear();
+            if (isMounted) setAcademicYear(year);
+            const savedYear = await AsyncStorage.getItem('faculty_task_year');
+            if (savedYear && isMounted) setSelectedYear(parseInt(savedYear, 10));
+            await loadFacultyData(isMounted);
+        };
+        init();
+        return () => { isMounted = false; };
     }, []);
 
     useEffect(() => {
         if (auth.currentUser?.uid && departmentId) {
-            const unsubscribe = loadTasks();
-            return unsubscribe;
+            const unsub = setupTasksSubscription();
+            return unsub;
         }
-        return undefined;
     }, [auth.currentUser?.uid, selectedYear, departmentId]);
 
-    // Real-time student fetching
     useEffect(() => {
-        let unsubscribeStudents = () => { };
+        let isMounted = true;
+        if (departmentId && selectedYear) {
+            fetchStudents(departmentId, selectedYear, isMounted);
+        }
+        return () => { isMounted = false; };
+    }, [departmentId, selectedYear]);
 
-        const fetchStudents = async () => {
-            if (!selectedYear || !departmentId) {
-                setStudents([]);
-                return;
-            }
-
-            setStudentsLoading(true);
-            const yearId = `year${selectedYear}`;
-            const studentsRef = collection(db, 'students', yearId, 'departments', departmentId, 'students');
-
-            unsubscribeStudents = onSnapshot(studentsRef,
-                (snapshot) => {
-                    const studentsList = snapshot.docs.map(doc => ({
-                        id: doc.id,
-                        ...doc.data(),
-                        completed: false
-                    }));
-
-                    setStudents(studentsList.sort((a, b) => {
-                        const rollA = parseInt(a.rollNo || a.rollNumber || 0, 10);
-                        const rollB = parseInt(b.rollNo || b.rollNumber || 0, 10);
-                        return rollA - rollB;
-                    }));
-
-                    setStudentsLoading(false);
-                },
-                (error) => {
-                    console.error('❌ Error loading students:', error);
-                    setStudents([]);
-                    setStudentsLoading(false);
-                }
-            );
-        };
-
-        fetchStudents();
-
-        return () => {
-            unsubscribeStudents();
-        };
-    }, [selectedYear, departmentId]);
-
-    const loadFacultyData = async () => {
+    const loadFacultyData = async (isMounted) => {
         try {
             const currentUser = auth.currentUser;
             if (!currentUser) return;
@@ -124,39 +90,28 @@ const FacultyTaskAssignmentScreen = () => {
                 getDoc(staffAdvisorRef)
             ]);
 
+            if (!isMounted) return;
+
             const userData = userSnap.exists() ? userSnap.data() : {};
             const facultyData = facultySnap.exists() ? facultySnap.data() : {};
-
             const staffAdvisorData = staffAdvisorSnap.exists() ? staffAdvisorSnap.data() : {};
 
             const resolvedCollegeId = userData.collegeId || facultyData.collegeId || null;
-            let resolvedDepartmentId =
+            let resolvedDept =
                 staffAdvisorData.departmentId ||
                 userData.departmentId ||
                 userData.departmentCode ||
                 facultyData.departmentId ||
                 facultyData.departmentCode ||
                 null;
-            const resolvedDepartmentName =
-                staffAdvisorData.departmentName ||
-                userData.departmentName ||
-                facultyData.departmentName ||
-                '';
+            const resolvedDeptName = staffAdvisorData.departmentName || userData.departmentName || facultyData.departmentName || '';
 
-            // Standardized department resolution using name context
-            resolvedDepartmentId = resolveDeptCode(resolvedDepartmentId, resolvedDepartmentName);
-
-            // Allow departmentId update if changed
-            if (resolvedDepartmentId !== departmentId) {
-                setDepartmentId(resolvedDepartmentId);
-            }
-
-            const resolvedYearId = staffAdvisorData.yearId || null;
+            resolvedDept = resolveDeptCode(resolvedDept, resolvedDeptName);
 
             setCollegeId(resolvedCollegeId);
-            setDepartmentId(resolvedDepartmentId);
-            setAdvisorYearId(resolvedYearId);
-            setUserRole(userData.role || facultyData.role || 'student');
+            setDepartmentId(resolvedDept);
+            setAdvisorYearId(staffAdvisorData.yearId || null);
+            setUserRole(userData.role || facultyData.role || 'faculty');
 
             const advisedReps = Array.isArray(staffAdvisorData.advisedReps) ? staffAdvisorData.advisedReps : [];
             const preferredRep = advisedReps.find(rep =>
@@ -170,40 +125,55 @@ const FacultyTaskAssignmentScreen = () => {
         }
     };
 
-
-
-    const loadTasks = () => {
+    const setupTasksSubscription = () => {
         if (!auth.currentUser?.uid || !departmentId) return;
 
         setLoading(true);
-        // Use Level-based Year: year_1, year_2, etc.
         const yearCollectionId = `year_${selectedYear}`;
-
-        // USER REQUEST: Filter in code, not in query
         const tasksRef = collection(db, 'taskAssignments', departmentId, yearCollectionId);
 
-        const unsubscribe = onSnapshot(tasksRef,
-            (snapshot) => {
-                const allTasks = snapshot.docs.map(doc => ({
-                    id: doc.id,
-                    ...doc.data()
-                }));
+        const unsub = onSnapshot(tasksRef, (snapshot) => {
+            const allTasks = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            })).sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+            setTasks(allTasks);
+            setLoading(false);
+        }, (error) => {
+            console.error('Error loading tasks:', error);
+            setLoading(false);
+        });
 
-                // Unified View: Show all tasks for the department/year
-                // User Request: Do not filter by advisorId.
-                const myTasks = allTasks;
+        return unsub;
+    };
 
-                myTasks.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
-                setTasks(myTasks);
-                setLoading(false);
-            },
-            (error) => {
-                console.error('Error loading tasks:', error);
-                setLoading(false);
-            }
-        );
+    const fetchStudents = async (dept, year, isMounted) => {
+        if (!dept || !year) return;
+        setStudentsLoading(true);
+        try {
+            const yearId = `year${year}`;
+            const studentsRef = collection(db, 'students', yearId, 'departments', dept, 'students');
+            const snapshot = await getDocs(studentsRef);
 
-        return () => unsubscribe();
+            if (!isMounted) return;
+
+            const studentsList = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data(),
+                completed: false
+            })).sort((a, b) => {
+                const rollA = parseInt(a.rollNo || a.rollNumber || 0, 10);
+                const rollB = parseInt(b.rollNo || b.rollNumber || 0, 10);
+                return rollA - rollB;
+            });
+
+            setStudents(studentsList);
+        } catch (error) {
+            console.error('❌ Error loading students:', error);
+            if (isMounted) setStudents([]);
+        } finally {
+            if (isMounted) setStudentsLoading(false);
+        }
     };
 
     const handleYearSelect = (year) => {
@@ -213,14 +183,9 @@ const FacultyTaskAssignmentScreen = () => {
     };
 
     const handleDeleteTask = (task) => {
-        if (userRole !== 'faculty') {
-            Alert.alert('Permission Denied', 'Only faculty can delete tasks.');
-            return;
-        }
-
         Alert.alert(
             'Delete Task',
-            'Deleting this task will permanently remove it from the assigned Class Representative dashboard.',
+            'Are you sure you want to delete this task?',
             [
                 { text: 'Cancel', style: 'cancel' },
                 {
@@ -230,7 +195,6 @@ const FacultyTaskAssignmentScreen = () => {
                         try {
                             setLoading(true);
                             const yearCollectionId = `year_${selectedYear}`;
-
                             const taskRef = doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id);
                             await deleteDoc(taskRef);
                             Alert.alert('Success', 'Task deleted successfully');
@@ -247,16 +211,11 @@ const FacultyTaskAssignmentScreen = () => {
     };
 
     const handleClearAllTasks = () => {
-        if (userRole !== 'faculty') {
-            Alert.alert('Permission Denied', 'Only faculty can delete tasks.');
-            return;
-        }
-
         if (tasks.length === 0) return;
 
         Alert.alert(
             'Clear All Tasks',
-            `Are you sure you want to delete ALL ${tasks.length} tasks for Year ${selectedYear}? This cannot be undone.`,
+            `Are you sure you want to delete ALL ${tasks.length} tasks for Year ${selectedYear}?`,
             [
                 { text: 'Cancel', style: 'cancel' },
                 {
@@ -266,19 +225,15 @@ const FacultyTaskAssignmentScreen = () => {
                         try {
                             setLoading(true);
                             const batch = writeBatch(db);
-
                             const yearCollectionId = `year_${selectedYear}`;
-
                             tasks.forEach(task => {
                                 const taskRef = doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id);
                                 batch.delete(taskRef);
                             });
-
                             await batch.commit();
-                            Alert.alert('Success', `All tasks for Year ${selectedYear} have been deleted.`);
+                            Alert.alert('Success', 'All tasks deleted.');
                         } catch (error) {
                             console.error('Error clearing tasks:', error);
-                            Alert.alert('Error', 'Failed to clear tasks');
                         } finally {
                             setLoading(false);
                         }
@@ -289,15 +244,10 @@ const FacultyTaskAssignmentScreen = () => {
     };
 
     const handleEditTask = (task) => {
-        if (userRole !== 'faculty') {
-            Alert.alert('Permission Denied', 'Only faculty can edit task details.');
-            return;
-        }
         setTaskTitle(task.title);
         setTaskDescription(task.description || '');
         setStartDate(task.startDate || '');
         setDueDate(task.dueDate || '');
-        setExpandedTaskId(null);
         setEditingTask(task);
         setShowCreateModal(true);
     };
@@ -312,41 +262,20 @@ const FacultyTaskAssignmentScreen = () => {
     };
 
     const formatDatePickerInput = (text) => {
-        // Strip non-numeric characters
         const cleaned = text.replace(/[^0-9]/g, '');
         let formatted = cleaned;
-
-        if (cleaned.length > 2) {
-            formatted = `${cleaned.slice(0, 2)}/${cleaned.slice(2)}`;
-        }
-        if (cleaned.length > 4) {
-            formatted = `${cleaned.slice(0, 2)}/${cleaned.slice(2, 4)}/${cleaned.slice(4, 8)}`;
-        }
-        return formatted.slice(0, 10); // Limit to DD/MM/YYYY
+        if (cleaned.length > 2) formatted = `${cleaned.slice(0, 2)}/${cleaned.slice(2)}`;
+        if (cleaned.length > 4) formatted = `${cleaned.slice(0, 2)}/${cleaned.slice(2, 4)}/${cleaned.slice(4, 8)}`;
+        return formatted.slice(0, 10);
     };
 
     const isValidDateStr = (dateStr) => {
-        if (!dateStr) return true; // Empty is handled by calling logic
+        if (!dateStr) return true;
         if (dateStr.length !== 10) return false;
-
         const [d, m, y] = dateStr.split('/').map(Number);
         if (isNaN(d) || isNaN(m) || isNaN(y)) return false;
-        if (m < 1 || m > 12) return false;
-        if (d < 1 || d > 31) return false;
-        if (y < 2000 || y > 2100) return false;
-
-        // Check actual date validity (e.g. Feb 30)
         const dt = new Date(y, m - 1, d);
         return dt && dt.getMonth() + 1 === m;
-    };
-
-    const compareDates = (start, end) => {
-        if (!start || !end) return true;
-        const [d1, m1, y1] = start.split('/').map(Number);
-        const [d2, m2, y2] = end.split('/').map(Number);
-        const date1 = new Date(y1, m1 - 1, d1);
-        const date2 = new Date(y2, m2 - 1, d2);
-        return date2 >= date1;
     };
 
     const handleSaveTask = async () => {
@@ -355,25 +284,16 @@ const FacultyTaskAssignmentScreen = () => {
                 Alert.alert('Error', 'Please enter a task title');
                 return;
             }
-
-            // Date validation
             if ((startDate && !isValidDateStr(startDate)) || (dueDate && !isValidDateStr(dueDate))) {
-                Alert.alert('Error', 'Please enter a valid date in DD/MM/YYYY format');
+                Alert.alert('Error', 'Invalid date format (DD/MM/YYYY)');
                 return;
             }
-
-            if (startDate && dueDate && !compareDates(startDate, dueDate)) {
-                Alert.alert('Error', 'Due Date cannot be before Start Date');
-                return;
-            }
-
             if (students.length === 0) {
-                Alert.alert('No Students', 'No students found in this department. Cannot create task.');
+                Alert.alert('No Students', 'No students found to assign.');
                 return;
             }
-
             if (!assignedRepId) {
-                Alert.alert('Configuration Error', 'No Class Representative assigned for this advisor.');
+                Alert.alert('Error', 'No representative assigned.');
                 return;
             }
 
@@ -383,7 +303,6 @@ const FacultyTaskAssignmentScreen = () => {
                 studentId: student.id,
                 rollNumber: student.rollNumber || student.rollNo,
                 name: student.name,
-                email: student.email,
                 completed: false,
                 completionDate: null
             }));
@@ -398,8 +317,6 @@ const FacultyTaskAssignmentScreen = () => {
                 });
             }
 
-            const allStudentIds = students.map(s => s.id);
-
             const taskData = {
                 title: taskTitle.trim(),
                 description: taskDescription.trim() || '',
@@ -409,34 +326,25 @@ const FacultyTaskAssignmentScreen = () => {
                 updatedAt: serverTimestamp(),
                 year: selectedYear,
                 departmentId: departmentId,
-                assignedStudents: allStudentIds,
                 students: assignedStudentsList,
                 subTasks: editingTask?.subTasks || [],
                 status: 'active',
-                lockedByAdvisor: editingTask?.lockedByAdvisor ?? false,
-                completedBy: editingTask?.completedBy ?? null,
                 assignedTo: assignedRepId
             };
 
             const yearCollectionId = `year_${selectedYear}`;
-
             const tasksCollectionRef = collection(db, 'taskAssignments', departmentId, yearCollectionId);
 
             if (editingTask) {
-                const taskDocRef = doc(tasksCollectionRef, editingTask.id);
-                await updateDoc(taskDocRef, taskData);
-                Alert.alert('Success', 'Task updated successfully');
+                await updateDoc(doc(tasksCollectionRef, editingTask.id), taskData);
+                Alert.alert('Success', 'Task updated');
             } else {
                 taskData.createdAt = serverTimestamp();
                 await addDoc(tasksCollectionRef, taskData);
-                Alert.alert('Success', `Task assigned successfully to all ${students.length} students`);
+                Alert.alert('Success', 'Task assigned');
             }
 
             setShowCreateModal(false);
-            setTaskTitle('');
-            setTaskDescription('');
-            setStartDate('');
-            setDueDate('');
             setEditingTask(null);
         } catch (error) {
             console.error('Error saving task:', error);
@@ -450,28 +358,19 @@ const FacultyTaskAssignmentScreen = () => {
         try {
             const studentIndex = task.students.findIndex(s => s.studentId === studentId);
             if (studentIndex === -1) return;
-
             const updatedStudents = [...task.students];
             const newStatus = !updatedStudents[studentIndex].completed;
-
             updatedStudents[studentIndex] = {
                 ...updatedStudents[studentIndex],
                 completed: newStatus,
                 completionDate: newStatus ? new Date().toISOString() : null
             };
-
             const yearCollectionId = `year_${selectedYear}`;
-
-            const taskRef = doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id);
-
-            await updateDoc(taskRef, {
+            await updateDoc(doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id), {
                 students: updatedStudents,
                 updatedAt: serverTimestamp()
             });
-        } catch (error) {
-            console.error('Error updating status:', error);
-            Alert.alert('Error', 'Failed to update status');
-        }
+        } catch (e) { console.error(e); }
     };
 
     const handleSelectAll = async (task, shouldComplete) => {
@@ -481,36 +380,23 @@ const FacultyTaskAssignmentScreen = () => {
                 completed: shouldComplete,
                 completionDate: shouldComplete ? new Date().toISOString() : null
             }));
-
             const yearCollectionId = `year_${selectedYear}`;
-
-            const taskRef = doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id);
-
-            await updateDoc(taskRef, {
+            await updateDoc(doc(db, 'taskAssignments', departmentId, yearCollectionId, task.id), {
                 students: updatedStudents,
                 updatedAt: serverTimestamp()
             });
-        } catch (error) {
-            console.error('Error updating all status:', error);
-            Alert.alert('Error', 'Failed to update all students');
-        }
+        } catch (e) { console.error(e); }
     };
 
     const getCheckboxColor = (student, dueDateStr) => {
         if (!student.completed) return '#ccc';
-        if (!dueDateStr) return '#16a085'; // Green for no deadline
-
+        if (!dueDateStr) return '#16a085';
         try {
-            // Parse DD/MM/YYYY to Date object
             const [d, m, y] = dueDateStr.split('/').map(Number);
             const dueDateObj = new Date(y, m - 1, d, 23, 59, 59);
             const completionDateObj = new Date(student.completionDate);
-
-            if (completionDateObj > dueDateObj) return '#f39c12'; // Orange for late
-            return '#16a085'; // Green for on time
-        } catch (e) {
-            return '#16a085';
-        }
+            return completionDateObj > dueDateObj ? '#f39c12' : '#16a085';
+        } catch (e) { return '#16a085'; }
     };
 
     const renderTaskItem = (task) => {
@@ -555,18 +441,15 @@ const FacultyTaskAssignmentScreen = () => {
                 {isExpanded && (
                     <View style={styles.taskDetails}>
                         {task.description ? <Text style={styles.taskDescription}>{task.description}</Text> : null}
-
                         <View style={styles.progressBarContainer}>
                             <View style={[styles.progressFill, { width: `${totalCount > 0 ? (completedCount / totalCount) * 100 : 0}%` }]} />
                         </View>
-
                         <View style={styles.selectAllRow}>
                             <Text style={styles.selectAllLabel}>Mark All Completed</Text>
                             <TouchableOpacity onPress={() => handleSelectAll(task, !allSelected)}>
                                 <Ionicons name={allSelected ? "checkbox" : "square-outline"} size={26} color={allSelected ? "#16a085" : "#ccc"} />
                             </TouchableOpacity>
                         </View>
-
                         <ScrollView style={styles.studentsList} nestedScrollEnabled={true}>
                             {task.students?.map((student, index) => (
                                 <View key={student.studentId || index} style={styles.studentItem}>
@@ -633,7 +516,6 @@ const FacultyTaskAssignmentScreen = () => {
             )}
 
             <ScrollView
-                ref={scrollRef}
                 style={styles.contentScroll}
                 contentContainerStyle={styles.contentPadding}
                 onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollAnim } } }], { useNativeDriver: false })}
@@ -669,7 +551,6 @@ const FacultyTaskAssignmentScreen = () => {
                                 onChangeText={setTaskTitle}
                                 placeholder="e.g. Assignment 2"
                             />
-
                             <Text style={styles.inputLabel}>Description (Optional)</Text>
                             <TextInput
                                 style={[styles.textInput, { height: 80 }]}
@@ -678,7 +559,6 @@ const FacultyTaskAssignmentScreen = () => {
                                 multiline
                                 placeholder="Enter details..."
                             />
-
                             <View style={styles.dateRow}>
                                 <View style={{ flex: 1, marginRight: 10 }}>
                                     <Text style={styles.inputLabel}>Start Date</Text>
@@ -701,16 +581,10 @@ const FacultyTaskAssignmentScreen = () => {
                                     />
                                 </View>
                             </View>
-                            <Text style={styles.hintText}>Leave dates empty for "No Deadline"</Text>
+                            <TouchableOpacity style={styles.saveButton} onPress={handleSaveTask}>
+                                <Text style={styles.saveButtonText}>{editingTask ? "Update Assignment" : "Assign to Class"}</Text>
+                            </TouchableOpacity>
                         </ScrollView>
-                        <View style={styles.modalFooter}>
-                            <TouchableOpacity style={styles.cancelBtn} onPress={() => setShowCreateModal(false)}>
-                                <Text style={styles.cancelBtnText}>Cancel</Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity style={styles.saveBtn} onPress={handleSaveTask}>
-                                <Text style={styles.saveBtnText}>{editingTask ? "Update" : "Save Task"}</Text>
-                            </TouchableOpacity>
-                        </View>
                     </View>
                 </View>
             </Modal>
@@ -720,57 +594,21 @@ const FacultyTaskAssignmentScreen = () => {
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#f9f9f9' },
-    coloredHeader: {
-        backgroundColor: '#0f5f73',
-        padding: 20,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between'
-    },
-    headerLeftContainer: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        flex: 1,
-    },
+    coloredHeader: { backgroundColor: '#0f5f73', padding: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    headerLeftContainer: { flexDirection: 'row', alignItems: 'center', flex: 1 },
     backButton: { marginRight: 15 },
     headerContent: { flex: 1 },
-    headerTitleSmall: { fontSize: 20, fontWeight: '700', color: '#fff', letterSpacing: 0.5 },
+    headerTitleSmall: { fontSize: 20, fontWeight: '700', color: '#fff' },
     headerDateText: { color: 'rgba(255,255,255,0.8)', fontSize: 13, marginTop: 2 },
-    headerAddButton: {
-        width: 40,
-        height: 40,
-        borderRadius: 20,
-        backgroundColor: 'rgba(255,255,255,0.2)',
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    yearTabsContainer: { backgroundColor: '#fff', paddingVertical: 12, paddingHorizontal: 16, borderBottomWidth: 1, borderBottomColor: '#eee' },
-    yearTabsLabel: { fontSize: 13, fontWeight: '600', color: '#888', marginBottom: 8 },
-    yearTab: { paddingHorizontal: 20, paddingVertical: 8, borderRadius: 20, backgroundColor: '#f0f0f0', marginRight: 10 },
-    yearTabActive: { backgroundColor: '#16a085' },
-    yearTabText: { color: '#666', fontWeight: '600', fontSize: 14 },
+    headerAddButton: { padding: 5 },
+    yearTabsContainer: { backgroundColor: '#fff', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#eee' },
+    yearTab: { paddingHorizontal: 20, paddingVertical: 8, marginRight: 10, borderRadius: 20, backgroundColor: '#f0f0f0', marginLeft: 10 },
+    yearTabActive: { backgroundColor: '#0f5f73' },
+    yearTabText: { color: '#666', fontWeight: '600' },
     yearTabTextActive: { color: '#fff' },
-    clearAllContainer: {
-        paddingHorizontal: 16,
-        paddingTop: 12,
-        alignItems: 'flex-end',
-    },
-    clearAllButton: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#fff',
-        paddingHorizontal: 12,
-        paddingVertical: 6,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: '#e74c3c',
-    },
-    clearAllText: {
-        color: '#e74c3c',
-        fontSize: 12,
-        fontWeight: '600',
-        marginLeft: 4,
-    },
+    clearAllContainer: { paddingHorizontal: 20, paddingTop: 15 },
+    clearAllButton: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-end', padding: 5 },
+    clearAllText: { color: '#e74c3c', fontSize: 12, fontWeight: '600', marginLeft: 5 },
     contentScroll: { flex: 1 },
     contentPadding: { padding: 16 },
     taskCard: { backgroundColor: '#fff', borderRadius: 16, marginBottom: 16, padding: 16, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.05, shadowRadius: 10, elevation: 3 },
@@ -782,7 +620,7 @@ const styles = StyleSheet.create({
     taskTitle: { fontSize: 17, fontWeight: '700', color: '#2c3e50' },
     taskStats: { fontSize: 13, color: '#7f8c8d', marginTop: 2 },
     taskDatesText: { fontSize: 11, color: '#16a085', fontWeight: '600', marginTop: 4 },
-    taskHeaderActions: { flexDirection: 'row', alignItems: 'center' },
+    taskHeaderActions: { flexDirection: 'row' },
     iconButtonAction: { padding: 6, marginLeft: 6 },
     taskDetails: { marginTop: 16, borderTopWidth: 1, borderTopColor: '#f1f1f1', paddingTop: 16 },
     taskDescription: { fontSize: 14, color: '#576574', marginBottom: 15, lineHeight: 20 },
@@ -794,23 +632,19 @@ const styles = StyleSheet.create({
     studentItem: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#fafafa' },
     studentInfo: { flex: 1 },
     studentRollNo: { fontSize: 11, color: '#95a5a6', fontWeight: '600' },
-    studentNameText: { fontSize: 15, fontWeight: '500', color: '#2c3e50', marginTop: 2 },
+    studentNameText: { fontSize: 14, fontWeight: '500', color: '#2c3e50', marginTop: 2 },
     emptyContainer: { alignItems: 'center', marginTop: 100, paddingHorizontal: 40 },
     emptyText: { fontSize: 20, fontWeight: '700', color: '#bdc3c7', marginTop: 20 },
-    emptySubtext: { fontSize: 14, color: '#95a5a6', textAlign: 'center', marginTop: 10, lineHeight: 20 },
+    emptySubtext: { fontSize: 14, color: '#95a5a6', textAlign: 'center', marginTop: 10 },
     modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
-    modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, maxHeight: '90%' },
-    modalHeader: { padding: 20, borderBottomWidth: 1, borderBottomColor: '#eee', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+    modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 30, borderTopRightRadius: 30, height: '80%' },
+    modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 20, borderBottomWidth: 1, borderBottomColor: '#eee' },
     modalTitle: { fontSize: 18, fontWeight: '700', color: '#2c3e50' },
-    inputLabel: { fontSize: 13, fontWeight: '600', color: '#7f8c8d', marginBottom: 8, marginTop: 5 },
-    textInput: { backgroundColor: '#f8f9fa', borderRadius: 12, padding: 12, fontSize: 15, color: '#2c3e50', borderWidth: 1, borderColor: '#ececec', marginBottom: 15 },
-    dateRow: { flexDirection: 'row', justifyContent: 'space-between' },
-    hintText: { fontSize: 11, color: '#95a5a6', fontStyle: 'italic', marginBottom: 20 },
-    modalFooter: { padding: 20, borderTopWidth: 1, borderTopColor: '#eee', flexDirection: 'row', gap: 12 },
-    cancelBtn: { flex: 1, padding: 15, borderRadius: 12, backgroundColor: '#f1f1f1', alignItems: 'center' },
-    cancelBtnText: { fontWeight: '600', color: '#666' },
-    saveBtn: { flex: 2, padding: 15, borderRadius: 12, backgroundColor: '#16a085', alignItems: 'center' },
-    saveBtnText: { fontWeight: '700', color: '#fff' },
+    inputLabel: { fontSize: 14, fontWeight: '600', color: '#34495e', marginBottom: 8, marginTop: 15 },
+    textInput: { backgroundColor: '#f8f9fa', borderRadius: 10, padding: 12, fontSize: 15, borderWidth: 1, borderColor: '#e9ecef', color: '#2c3e50' },
+    dateRow: { flexDirection: 'row', marginTop: 5 },
+    saveButton: { backgroundColor: '#0f5f73', padding: 16, borderRadius: 12, alignItems: 'center', marginTop: 30, marginBottom: 50 },
+    saveButtonText: { color: '#fff', fontSize: 16, fontWeight: '700' },
 });
 
 export default FacultyTaskAssignmentScreen;

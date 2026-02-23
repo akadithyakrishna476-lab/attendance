@@ -10,6 +10,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -31,6 +32,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { loadAcademicYear } from '../utils/academicYearManager';
 import { buildStaffAdvisorsArray, getBatchAdvisors, getTodoCollectionRef, getTodoDocRef, resolveDeptCode } from '../utils/todoHelpers';
 
 const StaffAdvisorScreen = () => {
@@ -81,11 +83,17 @@ const StaffAdvisorScreen = () => {
   const [messages, setMessages] = useState([]);
   const [inputMessage, setInputMessage] = useState('');
   const flatListRef = useRef(null);
-
-
+  const isMounted = useRef(true);
+  const subscriptionsRef = useRef([]);
 
   useEffect(() => {
-    loadUserStatus();
+    const init = async () => {
+      isMounted.current = true;
+      await loadAcademicYear();
+      loadUserStatus();
+    };
+    init();
+    return () => { isMounted.current = false; };
   }, []);
 
   // Refresh connected reps whenever the screen is focused
@@ -101,11 +109,28 @@ const StaffAdvisorScreen = () => {
     }, [isStaffAdvisor, advisorJoiningYear, userData])
   );
 
+  const handleSwitchBatch = (assignment) => {
+    subscriptionsRef.current.forEach(unsub => unsub && unsub());
+    subscriptionsRef.current = [];
+
+    if (assignment.joiningYear === advisorJoiningYear && assignment.departmentId === advisorDept) return;
+
+    setLoading(true);
+    setAdvisorJoiningYear(assignment.joiningYear);
+    setAdvisorDept(assignment.departmentId);
+
+    // Refresh connections and tasks for the new batch
+    autoConnectReps(assignment.joiningYear, assignment.departmentId);
+    setupRealtimeSubscriptions(auth.currentUser?.uid, `year_${assignment.joiningYear}`, assignment.departmentId);
+
+    setLoading(false);
+  };
+
   const loadUserStatus = async () => {
     try {
       const user = auth.currentUser;
       if (!user) {
-        setLoading(false);
+        if (isMounted.current) setLoading(false);
         return;
       }
 
@@ -117,139 +142,138 @@ const StaffAdvisorScreen = () => {
         getDoc(staffAdvisorRef)
       ]);
 
+      if (!isMounted.current) return;
+
       if (facultySnap.exists()) {
         const data = facultySnap.data();
         setUserData(data);
         setUserRole('faculty');
         setFacultyId(user.uid);
-      }
 
-      if (staffAdvisorSnap.exists()) {
-        const advisorData = staffAdvisorSnap.data();
-        const deptCode = resolveDeptCode(
-          advisorData.departmentId || advisorData.department || advisorData.departmentName || userData?.departmentId || userData?.department || 'UNKNOWN',
-          advisorData.departmentName || userData?.departmentName || ''
-        );
-        const yearId = advisorData.yearId || buildYearId(advisorData.joiningYear || advisorData.year || advisorData.advisorJoiningYear);
-        const joiningYear = yearId ? yearId.replace('year_', '') : '';
+        // Query all assignments for this facultyUID — search both field names
+        const saRef = collection(db, 'staffAdvisors');
+        const [snapByAdvisorId, snapByFacultyId] = await Promise.all([
+          getDocs(query(saRef, where('advisorId', '==', user.uid))),
+          getDocs(query(saRef, where('facultyId', '==', user.uid)))
+        ]);
 
-        setIsStaffAdvisor(true);
-        setAdvisorJoiningYear(joiningYear);
-        setAdvisorDept(deptCode);
-        setFacultyId(user.uid);
+        if (!isMounted.current) return;
 
-        await ensureYearDocument({
-          departmentId: deptCode,
-          yearId,
-          advisorId: user.uid,
-          advisorName: advisorData.advisorName || userData?.name
+        // Merge and deduplicate by doc ID
+        const seenIds = new Set();
+        const mergedDocs = [];
+        [snapByAdvisorId, snapByFacultyId].forEach(snap => {
+          snap.forEach(d => {
+            if (!seenIds.has(d.id)) { seenIds.add(d.id); mergedDocs.push(d); }
+          });
         });
 
-        setupRealtimeSubscriptions(user.uid, yearId, deptCode);
-      } else if (facultySnap.exists()) {
-        const data = facultySnap.data();
+        // Also check the single-doc pattern: doc ID === user.uid
+        if (!seenIds.has(user.uid)) {
+          try {
+            const selfDoc = await getDoc(doc(db, 'staffAdvisors', user.uid));
+            if (selfDoc.exists()) { mergedDocs.push(selfDoc); seenIds.add(user.uid); }
+          } catch (e) { /* ignore */ }
+        }
 
-        // CHECK FACULTY COLLECTION for advisor status (Fallback)
-        if (data.isStaffAdvisor) {
-          console.log('[StaffAdvisor] Found Advisor Status in Faculty Doc:', data);
-
-          setIsStaffAdvisor(true);
-          const rawYear = data.advisorJoiningYear || data.joiningYear || '';
-          const yearId = buildYearId(rawYear);
-          const joiningYear = yearId ? yearId.replace('year_', '') : '';
-          setAdvisorJoiningYear(joiningYear);
-
-          // Auto-connect and Subscribe
+        const assignments = [];
+        mergedDocs.forEach(snapDoc => {
+          const adData = snapDoc.data();
           const deptCode = resolveDeptCode(
-            data.departmentId || data.department || data.departmentCode || data.dept || 'UNKNOWN',
-            data.departmentName || data.department || ''
+            adData.departmentId || adData.department || adData.departmentName || data?.departmentId || data?.department || 'UNKNOWN',
+            adData.departmentName || data?.departmentName || ''
           );
-          setAdvisorDept(deptCode);
+          const rawYear = adData.joiningYear || adData.year || adData.advisorJoiningYear || '';
+          const joiningYear = rawYear.toString().replace(/[^0-9]/g, '');
 
-          await setDoc(
-            staffAdvisorRef,
-            {
-              advisorId: user.uid,
-              advisorName: data.name || data.facultyName || 'Staff Advisor',
+          if (joiningYear && deptCode) {
+            assignments.push({
+              id: snapDoc.id,
+              joiningYear,
               departmentId: deptCode,
-              departmentName: data.departmentName || data.department || deptCode,
-              joiningYear: joiningYear,
-              yearId: yearId,
-              isStaffAdvisor: true,
-              updatedAt: serverTimestamp()
-            },
-            { merge: true }
-          );
+              advisorName: adData.advisorName || data?.name || 'Staff Advisor'
+            });
+          }
+        });
 
-          await ensureYearDocument({
-            departmentId: deptCode,
-            yearId,
-            advisorId: user.uid,
-            advisorName: data.name || data.facultyName
-          });
+        if (assignments.length > 0) {
+          setIsStaffAdvisor(true);
+          setAdvisorList(assignments);
 
-          autoConnectReps(joiningYear, deptCode);
-          setupRealtimeSubscriptions(user.uid, yearId, deptCode);
+          // Auto-select first batch on load
+          const first = assignments[0];
+          setAdvisorJoiningYear(first.joiningYear);
+          setAdvisorDept(first.departmentId);
+
+          // Subscriptions for the first batch
+          autoConnectReps(first.joiningYear, first.departmentId);
+          setupRealtimeSubscriptions(user.uid, `year_${first.joiningYear}`, first.departmentId);
+        } else if (data.isStaffAdvisor) {
+          // Fallback legacy logic (Runtime matching only, NO setDoc)
+          const rawYear = data.advisorJoiningYear || data.joiningYear || '';
+          const joiningYear = rawYear.toString().replace(/[^0-9]/g, '');
+          const deptCode = resolveDeptCode(data.departmentId || data.department || 'UNKNOWN', data.departmentName || '');
+
+          if (joiningYear && deptCode) {
+            setIsStaffAdvisor(true);
+            setAdvisorJoiningYear(joiningYear);
+            setAdvisorDept(deptCode);
+            setAdvisorList([{
+              id: 'profile_fallback',
+              joiningYear,
+              departmentId: deptCode,
+              advisorName: data.name || 'Staff Advisor'
+            }]);
+
+            if (isMounted.current) {
+              autoConnectReps(joiningYear, deptCode);
+              setupRealtimeSubscriptions(user.uid, `year_${joiningYear}`, deptCode);
+            }
+          }
         } else {
-          // If not marked in faculty doc, prompt to enroll
-          console.log('[StaffAdvisor] Not marked as Staff Advisor.');
           setShowPrompt(true);
         }
       } else {
         // Check if Rep (in users collection)
         const userRef = doc(db, 'users', user.uid);
         const userSnap = await getDoc(userRef);
-        if (userSnap.exists()) {
+        if (userSnap.exists() && isMounted.current) {
           const data = userSnap.data();
           if (!data.isRepresentative) {
             Alert.alert('Access Denied', 'Only Class Representatives can access this portal.');
-            navigation.goBack();
             return;
           }
           setUserData(data);
           setUserRole('rep');
 
-          // Rep/Student/Official Rep needs to find their Staff Advisor
           const joiningYear = data.joiningYear;
           const dept = data.department || data.departmentCode || data.departmentId;
 
-          console.log('[StaffAdvisor] Rep looking for advisor:', { joiningYear, dept });
-
           if (!joiningYear || !dept) {
-            console.warn('[StaffAdvisor] Rep profile incomplete:', { joiningYear, dept });
             Alert.alert('Configuration Issue', 'Your profile is missing department or joining year information.');
-            navigation.goBack();
             return;
           }
 
-          // Fetch ALL advisors for this batch using consolidated helper
           const advisors = await getBatchAdvisors(joiningYear, dept, dept);
-          if (advisors.length > 0) {
-            console.log('[StaffAdvisor] Found Batch Advisors:', advisors.map(a => a.name));
+          if (advisors.length > 0 && isMounted.current) {
             const firstAdvisorId = advisors[0].id;
             const allNames = advisors.map(a => a.name).join(', ');
 
             setFacultyId(firstAdvisorId);
             setIsStaffAdvisor(true);
             setAdvisorJoiningYear(joiningYear);
-            setAdvisorDept(repDeptCode);
             setAdvisorList(advisors);
 
-            setupRealtimeSubscriptions(firstAdvisorId, joiningYear, repDeptCode);
+            setupRealtimeSubscriptions(firstAdvisorId, joiningYear, dept);
             setConnectedReps([{ id: user.uid, name: data.name, joiningYear: data.joiningYear }]);
             setUserData(prev => ({ ...prev, advisorName: allNames }));
-          } else {
-            console.warn('[StaffAdvisor] No advisor found for batch:', { joiningYear, repDeptCode });
-            Alert.alert('No Advisor', 'Your class does not have an assigned Staff Advisor yet.');
-            navigation.goBack();
           }
         }
       }
     } catch (error) {
       console.error('Error loading user status:', error);
-      Alert.alert('Error', 'Failed to load status');
     } finally {
-      setLoading(false);
+      if (isMounted.current) setLoading(false);
     }
   };
 
@@ -280,187 +304,77 @@ const StaffAdvisorScreen = () => {
   };
 
   const autoConnectReps = async (year, department) => {
-    if (!year) {
-      console.warn('[StaffAdvisor] autoConnectReps: Missing year');
-      return;
-    }
+    if (!year) return;
 
     try {
-      setConnectionStatus('connecting');
+      if (isMounted.current) setConnectionStatus('connecting');
 
-      // 1. Resolve Constants
-      const targetYearInt = parseInt(year) || parseInt(year.toString().replace('year_', ''));
-      const targetYearStr = targetYearInt?.toString() || year.toString();
+      const targetYearStr = year.toString().replace(/[^0-9]/g, '');
+      const currentFacultyId = auth.currentUser?.uid;
 
-      // Get department identifiers from all possible sources
-      const rawDeptId = (department || userData?.departmentId || '').toString().toUpperCase().trim();
-      const rawDeptName = (userData?.departmentName || userData?.department || '').toString().toUpperCase().trim();
+      // Primary Source: Query staffAdvisors collection for THIS advisor
+      const saRef = collection(db, 'staffAdvisors');
+      const q1 = query(saRef, where('advisorId', '==', currentFacultyId));
+      const q2 = query(saRef, where('facultyId', '==', currentFacultyId));
 
-      console.log(`[StaffAdvisor] Starting Auto-Connect: Year=${targetYearInt}, DeptID=${rawDeptId}, DeptName=${rawDeptName}`);
-
-      // 2. Resolve Department Short Code (The "Single Source of Truth" for paths)
-      const resolvedCode = resolveDeptCode(department || rawDeptId || rawDeptName);
-      setAdvisorDept(resolvedCode);
-
-      // If still a long ID/Name, try to fallback to a mapping or use as is
-      console.log(`[StaffAdvisor] Resolved Short Code: ${resolvedCode}`);
-
-      // 3. Build Search Variations
-      const deptVariations = [...new Set([resolvedCode, rawDeptId, rawDeptName])].filter(v => v);
-      const collectionVariations = [...new Set([`department_${resolvedCode}`, `department_${rawDeptId}`, `department_${rawDeptName}`])].filter(v => v);
+      const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
 
       let foundRepsList = [];
+      const mergedDocs = [...snap1.docs];
+      snap2.forEach(d => {
+        if (!mergedDocs.some(md => md.id === d.id)) mergedDocs.push(d);
+      });
 
-      // 4. Search "classrepresentative" collection (Authoritative Link - DueList Pattern)
-      const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
-      const deptsArray = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AIDS'];
-      const currentFacultyId = auth.currentUser?.uid;
-      for (const y of years) {
-        for (const d of deptsArray) {
-          const collName = `department_${d}`;
-          try {
-            const crRef = collection(db, 'classrepresentative', y, collName);
-            const q = query(crRef, where('facultyId', '==', currentFacultyId));
-            const crSnap = await getDocs(q);
+      // Also check if doc ID is current UID
+      if (!mergedDocs.some(d => d.id === currentFacultyId)) {
+        const selfDoc = await getDoc(doc(db, 'staffAdvisors', currentFacultyId));
+        if (selfDoc.exists()) mergedDocs.push(selfDoc);
+      }
 
-            if (!crSnap.empty) {
-              console.log(`[StaffAdvisor] Found authoritative Rep link in ${y}/${d}`);
-              for (const docSnap of crSnap.docs) {
-                const crData = docSnap.data();
-                if (crData.active === false) continue;
+      mergedDocs.forEach(docSnap => {
+        const data = docSnap.data();
 
+        // Must match the joiningYear (Type-safe comparison)
+        const dYearRaw = (data.joiningYear || data.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
+        if (dYearRaw !== targetYearStr) return;
 
-                if (true) { // Using authoritative facultyId link
-                  // CRITICAL: Try to find the AUTH UID for this Rep using their email
-                  let authUid = crData.studentId || crData.id || docSnap.id;
-                  const repEmail = (crData.email || '').toLowerCase().trim();
-
-                  if (repEmail) {
-                    const userQuery = query(collection(db, 'users'), where('email', '==', repEmail), limit(1));
-                    const userSnap = await getDocs(userQuery);
-                    if (!userSnap.empty) {
-                      authUid = userSnap.docs[0].id;
-                      console.log(`[StaffAdvisor] Resolved Auth UID for ${repEmail}: ${authUid}`);
-                    }
-                  }
-
-                  if (!foundRepsList.some(r => r.repId === authUid)) {
-                    foundRepsList.push({
-                      id: docSnap.id,
-                      repId: authUid,
-                      repName: crData.name || crData.repName || 'Unknown Rep',
-                      departmentId: d,
-                      joiningYear: crData.joiningYear || targetYearInt,
-                      email: repEmail,
-                      ...crData
-                    });
-                  }
-                }
-              }
-            }
-          } catch (e) {
-            // Silently skip non-existent paths
-          }
+        // Use the advisedReps array if it exists
+        if (Array.isArray(data.advisedReps)) {
+          const filtered = data.advisedReps.map(rep => ({
+            id: rep.repId || rep.id,
+            name: rep.repName || rep.name || 'Class Representative',
+            joiningYear: targetYearStr,
+            departmentId: rep.departmentId || department
+          }));
+          foundRepsList = [...foundRepsList, ...filtered];
         }
-      }
 
-      // 5. Search "users" collection (Broad Query)
-      try {
-        const usersRef = collection(db, 'users');
-        const q1 = query(usersRef, where('role', 'in', ['CR', 'cr', 'representative', 'Rep', 'rep']));
-        const q2 = query(usersRef, where('isRepresentative', '==', true));
+        // Fallback to legacy single-rep fields
+        if (data.assignedClassRepId) {
+          foundRepsList.push({
+            id: data.assignedClassRepId,
+            name: data.assignedClassRepName || 'Class Representative',
+            joiningYear: targetYearStr,
+            departmentId: data.departmentId || department
+          });
+        }
+      });
 
-        const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
-        const combinedDocs = [...snap1.docs, ...snap2.docs];
-        const uniqueDocs = new Map();
-        combinedDocs.forEach(d => uniqueDocs.set(d.id, d));
+      // Deduplicate reps by ID
+      const finalReps = Array.from(new Map(foundRepsList.map(r => [r.id, r])).values());
 
-        console.log(`[StaffAdvisor] Scanning ${uniqueDocs.size} users with CR roles.`);
+      if (!isMounted.current) return;
+      setConnectedReps(finalReps);
+      setConnectionStatus(finalReps.length > 0 ? 'connected' : 'awaiting');
 
-        uniqueDocs.forEach(doc => {
-          const data = doc.data();
-          const userDeptId = (data.departmentId || '').toString().toUpperCase().trim();
-          const userDeptCode = (data.departmentCode || '').toString().toUpperCase().trim();
-          const userDeptName = (data.department || data.departmentName || '').toString().toUpperCase().trim();
-          const userYear = data.joiningYear;
-          const userEmail = (data.email || '').toLowerCase().trim();
-
-          const yearMatches = (userYear == targetYearInt || userYear?.toString() == targetYearStr);
-          const deptMatches = deptVariations.some(v =>
-            userDeptId === v || userDeptCode === v || userDeptName === v
-          );
-
-          if (yearMatches && deptMatches) {
-            // Check if already found by email to avoid duplicates but ensure Auth UID is used
-            const existingIdx = foundRepsList.findIndex(r => (r.email && r.email === userEmail) || r.repId === doc.id);
-
-            if (existingIdx !== -1) {
-              console.log(`[StaffAdvisor] Updating existing rep entry to Auth UID for: ${data.name}`);
-              foundRepsList[existingIdx].repId = doc.id; // Ensure Auth UID
-              foundRepsList[existingIdx].repName = data.name;
-            } else {
-              console.log(`[StaffAdvisor] New User Match Found: ${data.name} (UID: ${doc.id})`);
-              foundRepsList.push({
-                id: doc.id,
-                repId: doc.id,
-                repName: data.name,
-                departmentId: resolvedCode,
-                departmentName: rawDeptName,
-                joiningYear: targetYearInt,
-                email: userEmail,
-                ...data
-              });
-            }
-          }
-        });
-      } catch (e) {
-        console.warn('[StaffAdvisor] Error scanning users:', e.message);
-      }
-
-      // 6. Update State and Firestore
-      console.log(`[StaffAdvisor] Auto-Connect complete. Found ${foundRepsList.length} Reps.`);
-      setConnectedReps(foundRepsList);
-
-      const currentUser = auth.currentUser;
-      if (currentUser && foundRepsList.length > 0) {
-        setConnectionStatus('connected');
-        const staffAdvisorRef = doc(db, 'staffAdvisors', currentUser.uid);
-        const advisedRepsData = foundRepsList.map(r => ({
-          repId: r.repId || r.id,
-          repName: r.repName || r.name,
-          joiningYear: r.joiningYear,
-          departmentId: r.departmentId || resolvedCode
-        }));
-
-        const yearId = buildYearId(targetYearStr);
-        const saData = {
-          advisorId: currentUser.uid,
-          advisorName: userData?.name || userData?.facultyName || 'Staff Advisor',
-          departmentId: resolvedCode,
-          departmentName: rawDeptName,
-          joiningYear: targetYearStr,
-          yearId: yearId,
-          isStaffAdvisor: true,
-          advisedReps: advisedRepsData,
-          updatedAt: serverTimestamp()
-        };
-
-        await setDoc(staffAdvisorRef, saData, { merge: true });
-        await ensureYearDocument({
-          departmentId: resolvedCode,
-          yearId,
-          advisorId: currentUser.uid,
-          advisorName: userData?.name || userData?.facultyName
-        });
-
-        setupRealtimeSubscriptions(currentUser.uid, yearId, resolvedCode);
-      } else {
-        setConnectionStatus('awaiting');
+      if (finalReps.length > 0) {
+        const yearId = buildYearId(year);
+        setupRealtimeSubscriptions(currentFacultyId, yearId, department);
       }
 
     } catch (error) {
-      console.error('[StaffAdvisor] Critical error in auto-connection:', error);
-      setConnectionStatus('awaiting');
+      console.error('[StaffAdvisor] Error in auto-connection:', error);
+      if (isMounted.current) setConnectionStatus('awaiting');
     }
   };
 
@@ -490,7 +404,12 @@ const StaffAdvisorScreen = () => {
       return () => { };
     }
 
+    // Clear existing subs
+    subscriptionsRef.current.forEach(unsub => unsub && unsub());
+    subscriptionsRef.current = [];
+
     const unsubTasks = onSnapshot(todoCollectionRef, (snap) => {
+      if (!isMounted.current) return;
       const tasksList = snap.docs.map(doc => ({
         id: doc.id,
         ...doc.data()
@@ -506,27 +425,24 @@ const StaffAdvisorScreen = () => {
     });
 
     // Subscribe to Chat (Shared by department and year)
-    // Using simple client-side filtering + composite query if index exists
-    // Fallback: Query by year only (since index might be missing for dept+year) and filter client-side if needed
-    // Best approach: Use department + year query. If index missing, it will error in console, but user can create it.
-
-    // Note: We use the resolvedDept logic to ensure all advisors of same dept see same chats
     const chatQuery = query(
       collection(db, 'staffAdvisorChats'),
       where('department', '==', resolvedDept),
-      where('advisorJoiningYear', '==', yearStr)
+      where('advisorJoiningYear', '==', yearStr),
+      orderBy('timestamp', 'desc'),
+      limit(50)
     );
 
     const unsubChat = onSnapshot(chatQuery, (snap) => {
+      if (!isMounted.current) return;
       const chatList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      // Sort asc by timestamp
-      chatList.sort((a, b) => {
-        const tA = a.timestamp?.toMillis ? a.timestamp.toMillis() : 0;
-        const tB = b.timestamp?.toMillis ? b.timestamp.toMillis() : 0;
-        return tA - tB;
-      });
+      chatList.reverse();
       setMessages(chatList);
+    }, (error) => {
+      console.error('[StaffAdvisor] Chat subscription error:', error);
     });
+
+    subscriptionsRef.current = [unsubTasks, unsubChat];
 
     return () => {
       unsubTasks();
@@ -851,15 +767,40 @@ const StaffAdvisorScreen = () => {
 
   const renderOverviewTab = () => (
     <View style={styles.tabContent}>
+      {advisorList.length > 1 && (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Switch Assigned Batch</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }}>
+            {advisorList.map((ad, idx) => (
+              <TouchableOpacity
+                key={idx}
+                onPress={() => handleSwitchBatch(ad)}
+                style={[
+                  styles.batchTab,
+                  advisorJoiningYear === ad.joiningYear && advisorDept === ad.departmentId && styles.activeBatchTab
+                ]}
+              >
+                <Text style={[
+                  styles.batchTabText,
+                  advisorJoiningYear === ad.joiningYear && advisorDept === ad.departmentId && styles.activeBatchTabText
+                ]}>
+                  {ad.joiningYear} - {ad.departmentId.toUpperCase()}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+      )}
+
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Advisor Information</Text>
         <View style={styles.infoRow}>
-          <Text style={styles.label}>Assigned Joining Year:</Text>
+          <Text style={styles.label}>Active Batch:</Text>
           <Text style={styles.value}>{advisorJoiningYear}</Text>
         </View>
         <View style={styles.infoRow}>
-          <Text style={styles.label}>Department:</Text>
-          <Text style={styles.value}>{(userData?.department || userData?.departmentName || 'N/A').toUpperCase()}</Text>
+          <Text style={styles.label}>Active Department:</Text>
+          <Text style={styles.value}>{(advisorDept || 'N/A').toUpperCase()}</Text>
         </View>
         <View style={styles.infoRow}>
           <Text style={styles.label}>{userRole === 'faculty' ? 'Connected Rep:' : 'Staff Advisor:'}</Text>
@@ -873,14 +814,21 @@ const StaffAdvisorScreen = () => {
                     const email = (item.email || '').toLowerCase().trim();
                     const key = email ? `${name}_${email}` : name;
                     return [key, item];
-                  })).values()).map((rep, idx) => (
-                    <View key={idx} style={{ alignItems: 'flex-end', marginTop: idx > 0 ? 12 : 0, paddingBottom: 8, borderBottomWidth: idx < connectedReps.length - 1 ? 0.5 : 0, borderBottomColor: '#eee' }}>
-                      <Text style={[styles.value, { fontWeight: '700', fontSize: 15 }]}>{rep.repName || rep.name}</Text>
-                      <Text style={[styles.label, { fontSize: 13, marginTop: 4, color: '#555' }]}>
-                        {rep.joiningYear} Batch • {(rep.departmentName || rep.departmentId || '').toUpperCase()}
-                      </Text>
-                    </View>
-                  ))}
+                  })).values()).map((rep, idx) => {
+                    // Logic to hide internal Alphanumeric IDs
+                    const deptDisplay = (rep.departmentName && rep.departmentName.length > 5)
+                      ? rep.departmentName
+                      : (rep.departmentId && rep.departmentId.length < 10) ? rep.departmentId : '';
+
+                    return (
+                      <View key={idx} style={{ alignItems: 'flex-end', marginTop: idx > 0 ? 12 : 0, paddingBottom: 8, borderBottomWidth: idx < connectedReps.length - 1 ? 0.5 : 0, borderBottomColor: '#eee' }}>
+                        <Text style={[styles.value, { fontWeight: '700', fontSize: 15 }]}>{rep.repName || rep.name}</Text>
+                        <Text style={[styles.label, { fontSize: 13, marginTop: 4, color: '#555' }]}>
+                          {rep.joiningYear} Batch {deptDisplay ? `• ${deptDisplay.toUpperCase()}` : ''}
+                        </Text>
+                      </View>
+                    );
+                  })}
                 </View>
               ) : (
                 <Text style={[styles.value, { color: connectionStatus === 'connecting' ? '#f39c12' : '#e74c3c' }]}>
@@ -1767,6 +1715,27 @@ const styles = StyleSheet.create({
   },
   subTaskDeleteButton: {
     padding: 6,
+  },
+  batchTab: {
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+    borderRadius: 20,
+    backgroundColor: '#f1f2f6',
+    marginRight: 10,
+    borderWidth: 1,
+    borderColor: '#eee',
+  },
+  activeBatchTab: {
+    backgroundColor: '#9b59b6',
+    borderColor: '#9b59b6',
+  },
+  batchTabText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#7f8c8d',
+  },
+  activeBatchTabText: {
+    color: '#fff',
   },
 });
 

@@ -1,4 +1,4 @@
-import { collection, doc, getDocs, query, where } from 'firebase/firestore';
+import { collection, doc, getDocs } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
 
 /**
@@ -198,36 +198,56 @@ export const buildStaffAdvisorsArray = (advisorData, facultyId) => {
  * @param {string} departmentName - Fallback department name
  * @returns {Promise<Array>} List of advisor objects {id, name}
  */
-export const getBatchAdvisors = async (joiningYear, department, departmentName = '') => {
-    if (!joiningYear || !department) return [];
+export const getBatchAdvisors = async (joiningYear, department, currentUserId, departmentName = '') => {
+    if (!joiningYear) return [];
 
     try {
-        const targetYearStr = joiningYear.toString();
-        const targetDeptCode = resolveDeptCode(department, departmentName);
+        const targetYearStr = joiningYear.toString().replace(/[^0-9]/g, '');
+        const targetYearNum = parseInt(targetYearStr, 10);
 
-        // Query staffAdvisors collection
+        // Fetch from staffAdvisors - direct source of truth for mapping
         const saRef = collection(db, 'staffAdvisors');
-        const q = query(saRef, where('isStaffAdvisor', '==', true));
-        const snapshot = await getDocs(q);
+        const snapshot = await getDocs(saRef);
 
-        const advisors = snapshot.docs
-            .map(doc => ({ id: doc.id, ...doc.data() }))
-            .filter(d => {
-                const dYear = (d.joiningYear || d.advisorJoiningYear)?.toString();
-                const dDept = resolveDeptCode(
-                    d.departmentId || d.departmentName || d.department || '',
-                    d.departmentName || d.department || ''
-                );
-                return dYear === targetYearStr && dDept === targetDeptCode;
-            })
-            .map(m => ({
-                id: m.id,
-                name: m.advisorName || m.facultyName || m.name || 'Staff Advisor'
-            }));
+        const advisors = [];
+        snapshot.forEach(docSnap => {
+            const d = docSnap.data();
 
+            // Match joiningYear (Type-safe comparison)
+            const dYearRaw = (d.joiningYear || d.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
+            const dYearNum = parseInt(dYearRaw, 10);
+            if (isNaN(dYearNum) || dYearNum !== targetYearNum) return;
+
+            let isMatch = false;
+
+            // Match Logic Rule 1: Explicit repId link (for the current log-in user)
+            if (currentUserId) {
+                const topRepId = d.repId || d.assignedClassRepId;
+                if (topRepId === currentUserId) {
+                    isMatch = true;
+                } else if (Array.isArray(d.advisedReps)) {
+                    isMatch = d.advisedReps.some(rep => (rep.repId || rep.id) === currentUserId);
+                }
+            } else {
+                // If no UID (e.g. general batch lookup), filter by department
+                const targetDeptCode = resolveDeptCode(department, departmentName);
+                const dDeptRaw = d.departmentId || d.departmentCode || d.department || '';
+                const dDept = resolveDeptCode(dDeptRaw, d.departmentName || '');
+                if (dDept === targetDeptCode) isMatch = true;
+            }
+
+            if (isMatch) {
+                advisors.push({
+                    id: docSnap.id,
+                    name: d.advisorName || d.name || 'Staff Advisor'
+                });
+            }
+        });
+
+        console.log(`[getBatchAdvisors] Found ${advisors.length} advisors matching year=${targetYearStr} for user=${currentUserId || 'ANY'}`);
         return advisors;
     } catch (error) {
-        console.error('[TodoHelpers] Error fetching batch advisors:', error);
+        console.error('[TodoHelpers] Error fetching advisors:', error);
         return [];
     }
 };

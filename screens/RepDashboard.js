@@ -13,6 +13,8 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
+import { getYearDisplayLabel } from '../utils/academicYearManager';
+import { getBatchAdvisors } from '../utils/todoHelpers';
 
 const menuItems = [
   {
@@ -33,6 +35,7 @@ const RepDashboard = () => {
   const router = useRouter();
   const [userEmail, setUserEmail] = useState(null);
   const [repInfo, setRepInfo] = useState(null);
+  const [advisorName, setAdvisorName] = useState('Loading...');
   const [loading, setLoading] = useState(true);
 
   // Load rep assignment data when dashboard is focused
@@ -100,7 +103,33 @@ const RepDashboard = () => {
       console.error('Error loading rep data:', error);
       setRepInfo(null);
     } finally {
+      // Fetch dynamic advisor mapping AFTER rep data is loaded
+      const userId = auth.currentUser?.uid;
+      const cachedRep = await AsyncStorage.getItem('repInfo');
+      const profile = cachedRep ? JSON.parse(cachedRep) : null;
+      await fetchAdvisorDetails(userId, profile || repInfo);
       setLoading(false);
+    }
+  };
+
+  const fetchAdvisorDetails = async (uid, currentProfile) => {
+    if (!uid || !currentProfile) return;
+    try {
+      const rawYear = currentProfile.joiningYear || currentProfile.year || '';
+      const targetYearStr = rawYear.toString().replace(/[^0-9]/g, '');
+      const deptId = currentProfile.departmentId || currentProfile.departmentCode || currentProfile.department || '';
+      const deptName = currentProfile.departmentName || currentProfile.department || '';
+
+      if (!targetYearStr) return;
+
+      // Use the centralized helper which now queries the staffAdvisors collection
+      const advisors = await getBatchAdvisors(targetYearStr, deptId, uid, deptName);
+      const uniqueAdvisors = [...new Set(advisors.map(a => a.name))].filter(Boolean).join(', ');
+
+      setAdvisorName(uniqueAdvisors || 'Not assigned');
+    } catch (e) {
+      console.warn('[RepDashboard] Advisor fetch error:', e);
+      setAdvisorName('Not assigned');
     }
   };
 
@@ -161,6 +190,10 @@ const RepDashboard = () => {
                   <Text style={styles.infoValue}>{repInfo.departmentId}</Text>
                 </View>
               )}
+              <View style={styles.infoRow}>
+                <Text style={styles.infoLabel}>Staff Advisor:</Text>
+                <Text style={styles.infoValue}>{advisorName}</Text>
+              </View>
             </View>
           )}
 

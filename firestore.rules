@@ -102,6 +102,22 @@ service cloud.firestore {
       allow read, write: if isAuthenticated();
     }
     
+    // Colleges and Departments metadata
+    match /colleges/{collegeId} {
+      allow read: if isAuthenticated();
+      match /{path=**} {
+        allow read: if isAuthenticated();
+      }
+    }
+    
+    // Subject Hierarchy (Admin managed)
+    match /subjects/{schemeId} {
+      allow read: if isAuthenticated();
+      match /{path=**} {
+        allow read: if isAuthenticated();
+      }
+    }
+
     // Add other existing collection rules here...
   }
 }

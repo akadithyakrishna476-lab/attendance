@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
 import { collection, doc, getDoc, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useEffect, useRef, useState } from 'react';
@@ -20,108 +21,99 @@ import { resolveDeptCode } from '../utils/todoHelpers';
 
 const { width } = Dimensions.get('window');
 
-
-
 const CRTaskAssignmentScreen = () => {
   const router = useRouter();
   const [selectedYear, setSelectedYear] = useState(1);
   const [academicYear, setAcademicYear] = useState(2025);
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [students, setStudents] = useState([]);
   const [departmentId, setDepartmentId] = useState(null);
-  const [collegeId, setCollegeId] = useState(null);
   const [yearId, setYearId] = useState(null);
   const [repUid, setRepUid] = useState(null);
   const [expandedTaskId, setExpandedTaskId] = useState(null);
-  const [userRole, setUserRole] = useState(null);
+  const [crData, setCrData] = useState(null);
 
-  const scrollRef = useRef(null);
   const scrollAnim = useRef(new Animated.Value(0)).current;
+  const taskUnsubRef = useRef(null);
 
   useEffect(() => {
-    loadCRData();
-    const currentYear = getCurrentAcademicYear();
-    setAcademicYear(currentYear);
+    let isMounted = true;
+    const init = async () => {
+      setLoading(true);
+      const year = await getCurrentAcademicYear();
+      if (isMounted) setAcademicYear(year);
+      await loadCRData(isMounted);
+    };
+    init();
+    return () => { isMounted = false; };
   }, []);
-
-  const buildYearId = (rawYear) => {
-    if (!rawYear) return null;
-    const str = rawYear.toString().trim();
-    if (!str) return null;
-    return str.startsWith('year_') ? str : `year_${str}`;
-  };
 
   useEffect(() => {
     if (repUid && departmentId && yearId) {
-      const unsubscribe = loadTasks();
-      return unsubscribe;
+      const unsub = setupTasksSubscription();
+      return unsub;
     }
-    return undefined;
   }, [repUid, departmentId, yearId]);
 
-  const loadCRData = async () => {
+  const loadCRData = async (isMounted) => {
     try {
       const authUid = auth.currentUser?.uid;
       if (!authUid) return;
 
+      setRepUid(authUid);
+
+      // Try cache first
+      const cached = await AsyncStorage.getItem('crData');
+      if (cached && isMounted) {
+        const data = JSON.parse(cached);
+        setCrData(data);
+        const currentYear = parseInt(data.currentYear || data.year_level || 1, 10);
+        setSelectedYear(currentYear);
+        setYearId(`year_${currentYear}`);
+        setDepartmentId(resolveDeptCode(data.departmentId || data.departmentCode, data.departmentName || data.department));
+      }
+
       const userDocRef = doc(db, 'users', authUid);
       const userSnap = await getDoc(userDocRef);
 
-      if (!userSnap.exists()) return;
+      if (!isMounted || !userSnap.exists()) return;
 
       const userData = userSnap.data();
+      setCrData(userData);
+      AsyncStorage.setItem('crData', JSON.stringify(userData)).catch(() => { });
+
       const currentYear = parseInt(userData.currentYear || userData.year_level || 1, 10);
-      const resolvedYearId = `year_${currentYear}`;
-
-      setCollegeId(userData.collegeId || null);
-      const rawDeptId = userData.departmentId || userData.departmentCode || null;
-      const rawDeptName = userData.department || userData.departmentName || '';
-
-      const resolvedDept = resolveDeptCode(rawDeptId, rawDeptName);
-      setDepartmentId(resolvedDept);
-      setYearId(resolvedYearId);
-      setRepUid(authUid);
       setSelectedYear(currentYear);
-      setUserRole(userData.role || 'representative');
+
     } catch (error) {
       console.error('Error loading CR data:', error);
+    } finally {
+      if (isMounted) setLoading(false);
     }
   };
 
-  const loadTasks = () => {
-    if (!repUid || !departmentId || !yearId) return;
+  const setupTasksSubscription = () => {
+    if (!departmentId || !yearId) return;
 
-    setLoading(true);
-    // USER REQUEST: Filter in code, not in query
+    if (taskUnsubRef.current) taskUnsubRef.current();
+
     const tasksRef = collection(db, 'taskAssignments', departmentId, yearId);
 
-    const unsubscribe = onSnapshot(tasksRef,
-      (snapshot) => {
-        const allTasks = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        }));
+    const unsub = onSnapshot(tasksRef, (snapshot) => {
+      const allTasks = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      })).sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
 
-        // Show all tasks for this Year/Department (Implicitly assigned to this Class)
-        const myTasks = allTasks;
+      setTasks(allTasks);
+      setLoading(false);
+    }, (err) => {
+      console.error('Error loading tasks:', err);
+      setLoading(false);
+    });
 
-        myTasks.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
-        setTasks(myTasks);
-        setLoading(false);
-      },
-      (error) => {
-        console.error('Error loading tasks:', error);
-        setLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  };
-
-  const handleYearSelect = (year) => {
-    setSelectedYear(year);
-    setTasks([]);
+    taskUnsubRef.current = unsub;
+    return unsub;
   };
 
   const handleToggleStudentStatus = async (task, studentId) => {
@@ -322,7 +314,6 @@ const CRTaskAssignmentScreen = () => {
       </View>
 
       <ScrollView
-        ref={scrollRef}
         style={styles.contentScroll}
         contentContainerStyle={styles.contentPadding}
         onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrollAnim } } }], { useNativeDriver: false })}

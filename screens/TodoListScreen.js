@@ -3,16 +3,12 @@ import { useFocusEffect } from '@react-navigation/native';
 import { useNavigation } from 'expo-router';
 import {
   addDoc,
-  collection,
   deleteDoc,
   doc,
   getDoc,
-  getDocs,
   onSnapshot,
-  query,
   serverTimestamp,
-  updateDoc,
-  where
+  updateDoc
 } from 'firebase/firestore';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -38,11 +34,19 @@ import {
 
 const TodoListScreen = () => {
   const navigation = useNavigation();
-  // Hardware back: go to previous screen if possible
+  // Hardware back: only navigate back if no modals are open and intentionally requested
   useFocusEffect(
     useCallback(() => {
       const onBackPress = () => {
+        // Prevent accidental back navigation if any modal is visible
+        if (showAddModal || showEditModal) {
+          setShowAddModal(false);
+          setShowEditModal(false);
+          return true;
+        }
+
         if (navigation.canGoBack()) {
+          console.log('[TodoList] Intentional hardware back navigation');
           navigation.goBack();
           return true;
         }
@@ -50,7 +54,7 @@ const TodoListScreen = () => {
       };
       const subscription = BackHandler.addEventListener('hardwareBackPress', onBackPress);
       return () => subscription.remove();
-    }, [navigation])
+    }, [navigation, showAddModal, showEditModal])
   );
   const [tasks, setTasks] = useState([]);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -75,6 +79,9 @@ const TodoListScreen = () => {
   const [editingTask, setEditingTask] = useState(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editTaskTitle, setEditTaskTitle] = useState('');
+
+  // Error Handling State
+  const [errorMsg, setErrorMsg] = useState(null);
 
   // Sub-tasks State
   const [newSubTasks, setNewSubTasks] = useState([]);
@@ -110,7 +117,7 @@ const TodoListScreen = () => {
         // Validate Staff Advisor access
         if (!validateStaffAdvisorAccess(data)) {
           console.warn('[TodoList] Faculty user is not a Staff Advisor');
-          Alert.alert('Access Denied', 'Only Staff Advisors can access the Todo feature.');
+          setErrorMsg('Only Staff Advisors can access the Todo feature.');
           setLoading(false);
           return;
         }
@@ -131,82 +138,63 @@ const TodoListScreen = () => {
           setupRealtimeSubscriptions(user.uid, data.advisorJoiningYear, facultyDept);
         } else {
           console.warn('[TodoList] Faculty user is not a Staff Advisor or missing batch year');
-          Alert.alert('Access Denied', 'Only Staff Advisors can access the Todo feature.');
+          setErrorMsg('Staff Advisor profile incomplete.');
           setLoading(false);
         }
       } else {
-        // 2. Rep flow: resolve Batch from users/classrepresentative collections (Unified Pattern)
+        // 2. Rep flow: resolve Batch from users collection and staffAdvisors mapping
         try {
-          const currentEmail = user.email?.toLowerCase().trim();
-
           // A. Core Profile Sync (Auth Source)
           const userSnap = await getDoc(doc(db, 'users', user.uid));
-          let liveDeptId = '';
-          let liveDeptName = '';
-          let liveJoiningYear = '';
-
-          if (userSnap.exists()) {
-            const uData = userSnap.data();
-            liveDeptId = uData.departmentId || uData.departmentCode || '';
-            liveDeptName = uData.department || uData.departmentName || '';
-            liveJoiningYear = (uData.joiningYear || uData.advisorJoiningYear || '').toString();
-            setUserData(uData);
-          }
-
-          // B. Authoritative Rep Lookup (Class Link)
-          const years = ['year1', 'year2', 'year3', 'year4', 'year_1', 'year_2', 'year_3', 'year_4'];
-          const departments = ['CSE', 'IT', 'ECE', 'EEE', 'MECH', 'CIVIL', 'AIDS'];
-
-          let foundCRData = null;
-          for (const year of years) {
-            for (const dept of departments) {
-              try {
-                const crRef = collection(db, 'classrepresentative', year, `department_${dept}`);
-                let snapshot = await getDocs(query(crRef, where('authUid', '==', user.uid)));
-                if (snapshot.empty && currentEmail) {
-                  snapshot = await getDocs(query(crRef, where('email', '==', currentEmail)));
-                }
-
-                if (!snapshot.empty) {
-                  foundCRData = snapshot.docs[0].data();
-                  break;
-                }
-              } catch (e) { continue; }
-            }
-            if (foundCRData) break;
-          }
-
-          const finalJoiningYear = foundCRData?.joiningYear || foundCRData?.year || liveJoiningYear;
-          const finalDeptId = foundCRData?.departmentId || foundCRData?.departmentName || foundCRData?.department || liveDeptId;
-          const finalDeptName = foundCRData?.departmentName || liveDeptName;
-
-          if (!finalJoiningYear || !finalDeptId) {
-            console.warn('[TodoList] Rep profile incomplete. Year:', finalJoiningYear, 'Dept:', finalDeptId);
+          if (!userSnap.exists()) {
+            console.warn('[TodoList] User document not found');
             setNoAdvisor(true);
             setLoading(false);
             return;
           }
 
-          setUserRole('rep');
-          const resolvedDept = resolveDeptCode(finalDeptId, finalDeptName);
-          setAdvisorDept(resolvedDept);
-          setAdvisorJoiningYear(finalJoiningYear);
+          const uData = userSnap.data();
+          const liveDeptId = uData.departmentId || uData.departmentCode || uData.department || '';
+          const liveDeptName = uData.department || uData.departmentName || '';
+          const liveJoiningYear = (uData.joiningYear || uData.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
 
-          // Fetch ALL advisors for this batch
-          const advisorsList = await getBatchAdvisors(finalJoiningYear, finalDeptId, finalDeptName);
-          if (advisorsList.length > 0) {
-            setAdvisorName(advisorsList.map(a => a.name).join(', '));
-            setFacultyId(advisorsList[0].id); // Use first one for subscription context if needed, but todo paths are shared
+          if (!liveJoiningYear || !liveDeptId) {
+            console.warn('[TodoList] Rep profile incomplete. Year:', liveJoiningYear, 'Dept:', liveDeptId);
+            setNoAdvisor(true);
+            setLoading(false);
+            return;
           }
 
-          setupRealtimeSubscriptions('SHARED', finalJoiningYear, resolvedDept);
+          setUserData(uData);
+          setUserRole('rep');
+          const resolvedDept = resolveDeptCode(liveDeptId, liveDeptName);
+          setAdvisorDept(resolvedDept);
+          setAdvisorJoiningYear(liveJoiningYear);
+
+          // B. Fetch matching advisors from staffAdvisors (Dynamic Mapping)
+          const matchedAdvisors = await getBatchAdvisors(liveJoiningYear, liveDeptId, user.uid, liveDeptName);
+
+          if (matchedAdvisors.length > 0) {
+            const advisorNames = matchedAdvisors
+              .map(a => (a.name || a.advisorName || '').replace(/,+$/, '').trim())
+              .filter(Boolean)
+              .join(', ');
+
+            setAdvisorName(advisorNames || 'Staff Advisor');
+            setFacultyId(matchedAdvisors[0].id);
+            setupRealtimeSubscriptions('SHARED', liveJoiningYear, resolvedDept);
+            setNoAdvisor(false);
+          } else {
+            console.warn('[TodoList] No matching Staff Advisor found with explicit link for user:', user.uid);
+            setNoAdvisor(true);
+          }
+          setLoading(false);
           return;
         } catch (e) {
           console.error('[TodoList] Error resolving Rep connection:', e);
+          setNoAdvisor(true);
+          setLoading(false);
         }
-
-        setNoAdvisor(true);
-        setLoading(false);
       }
     } catch (error) {
       console.error('[TodoList] Error in loadUserStatus:', error);
@@ -214,132 +202,6 @@ const TodoListScreen = () => {
     }
   };
 
-  const findAdvisor = async (joiningYear, dept, setError = true) => {
-    setMyDept(dept);
-    console.log('[TodoList] Searching for Staff Advisor. Year:', joiningYear, 'Dept:', dept);
-
-    const targetYearStr = joiningYear.toString();
-    const targetYearNum = parseInt(joiningYear);
-
-    try {
-      console.log('[TodoList] Finding advisor for Year:', targetYearStr, 'Dept:', dept);
-      const facultyRef = collection(db, 'faculty');
-      const qString = query(facultyRef, where('advisorJoiningYear', '==', targetYearStr));
-      const qNumber = !isNaN(targetYearNum) ? query(facultyRef, where('advisorJoiningYear', '==', targetYearNum)) : null;
-
-      const [snapString, snapNumber] = await Promise.all([
-        getDocs(qString),
-        qNumber ? getDocs(qNumber) : Promise.resolve({ docs: [] })
-      ]);
-
-      // Merge results, removing duplicates by ID
-      const mergedDocs = [...snapString.docs, ...snapNumber.docs];
-      const uniqueDocsMap = new Map();
-      mergedDocs.forEach(d => uniqueDocsMap.set(d.id, d));
-      const facultySnapDocs = Array.from(uniqueDocsMap.values());
-
-      console.log(`[TodoList] Found ${facultySnapDocs.length} advisors in faculty collection.`);
-
-      const normalizeDept = (d) => {
-        if (!d) return '';
-        const s = d.toString().toUpperCase().trim();
-        // Map common abbreviations to full names
-        const map = {
-          'IT': 'INFORMATION TECHNOLOGY',
-          'CSE': 'COMPUTER SCIENCE',
-          'CS': 'COMPUTER SCIENCE',
-          'ECE': 'ELECTRONICS AND COMMUNICATION',
-          'EEE': 'ELECTRONICS AND ELECTRICAL',
-          'MECH': 'MECHANICAL ENGINEERING',
-          'CIVIL': 'CIVIL ENGINEERING',
-          'AIDS': 'ARTIFICIAL INTELLIGENCE'
-        };
-        return map[s] || s;
-      };
-
-      const targetDeptNorm = normalizeDept(dept);
-      console.log(`[TodoList] Target Dept Normalized: "${targetDeptNorm}"`);
-
-      const matchingAdvisors = facultySnapDocs.filter(doc => {
-        const fData = doc.data();
-        const fDept = fData.departmentName || fData.department || fData.dept || fData.departmentId;
-        const fDeptNorm = normalizeDept(fDept);
-
-        // Fuzzy matching for department
-        const deptMatch = fDeptNorm === targetDeptNorm ||
-          (fDeptNorm && targetDeptNorm && (fDeptNorm.includes(targetDeptNorm) || targetDeptNorm.includes(fDeptNorm)));
-
-        console.log(`[TodoList] Checking Faculty: ${fData.name}, Dept: "${fDept}" -> Norm: "${fDeptNorm}". Match: ${deptMatch}`);
-
-        return deptMatch;
-      });
-
-
-      if (matchingAdvisors.length > 0) {
-        const advisorDoc = matchingAdvisors[0];
-        const advisorData = advisorDoc.data();
-        const advisorYear = advisorData.advisorJoiningYear || advisorData.joiningYear;
-
-        console.log('[TodoList] Found advisor in faculty:', advisorData.name, 'ID:', advisorDoc.id);
-
-        setFacultyId(advisorDoc.id);
-        setAdvisorName(advisorData.name || 'Staff Advisor');
-        setAdvisorDept(advisorData.departmentName || 'Unknown Dept');
-        setAdvisorJoiningYear(advisorYear);
-
-        const resolvedDept = resolveDeptCode(dept);
-        setupRealtimeSubscriptions(advisorDoc.id, advisorYear, resolvedDept);
-        setNoAdvisor(false);
-        return true;
-      }
-
-      // Attempt 2: Search 'staffAdvisors' collection
-      console.log('[TodoList] Checking staffAdvisors collection...');
-      const saRef = collection(db, 'staffAdvisors');
-      const saSnap = await getDocs(query(saRef, where('isStaffAdvisor', '==', true)));
-
-      const saMatch = saSnap.docs.find(d => {
-        const dData = d.data();
-        const dYear = dData.joiningYear;
-        const dDept = dData.departmentId || dData.departmentName || dData.department || '';
-        const dDeptCode = resolveDeptCode(dDept);
-        const targetDeptCode = resolveDeptCode(dept);
-
-        return dYear?.toString() === targetYearStr && dDeptCode === targetDeptCode;
-      });
-
-      if (saMatch) {
-        const saData = saMatch.data();
-        console.log('[TodoList] Found advisor in staffAdvisors:', saData.advisorName);
-
-        setFacultyId(saMatch.id);
-        setAdvisorName(saData.advisorName || 'Staff Advisor');
-        setAdvisorDept(saData.departmentName || 'Unknown Dept');
-        setAdvisorJoiningYear(saData.joiningYear);
-
-        const resolvedDept = resolveDeptCode(dept);
-        setupRealtimeSubscriptions(saMatch.id, saData.joiningYear, resolvedDept);
-        setNoAdvisor(false);
-        return true;
-      }
-
-      console.warn('[TodoList] No matching Staff Advisor found.');
-
-      if (setError) {
-        setNoAdvisor(true);
-        setLoading(false);
-      }
-
-      return false;
-    } catch (error) {
-      console.error('[TodoList] Error in findAdvisor:', error);
-      if (setError) {
-        setNoAdvisor(true);
-        setLoading(false);
-      }
-      return false;
-    }
-  };
 
   const setupRealtimeSubscriptions = (fId, year, dept) => {
     console.log('[TodoList] Subscribing to tasks for Year:', year, 'Dept:', dept);
@@ -790,8 +652,30 @@ const TodoListScreen = () => {
   );
 
   const displayTasks = getFilteredAndSortedTasks();
-  const pendingCount = tasks.filter(t => !t.completed).length;
-  const completedCount = tasks.filter(t => t.completed).length;
+  if (loading) {
+    return (
+      <View style={styles.centerContainer}>
+        <ActivityIndicator size="large" color="#0f5f73" />
+        <Text style={styles.loadingText}>Loading Tasks...</Text>
+      </View>
+    );
+  }
+
+  if (errorMsg) {
+    return (
+      <SafeAreaView style={styles.centerContainer}>
+        <Ionicons name="lock-closed-outline" size={80} color="#e74c3c" />
+        <Text style={[styles.loadingText, { color: '#2c3e50', fontWeight: 'bold', fontSize: 18, marginTop: 20 }]}>Access Restricted</Text>
+        <Text style={[styles.loadingText, { textAlign: 'center', paddingHorizontal: 40, marginTop: 10 }]}>{errorMsg}</Text>
+        <TouchableOpacity
+          onPress={() => navigation.goBack()}
+          style={[styles.submitButton, { marginTop: 30, paddingHorizontal: 30 }]}
+        >
+          <Text style={styles.submitButtonText}>Go Back</Text>
+        </TouchableOpacity>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.container}>

@@ -15,15 +15,27 @@ export default function Index() {
       try {
         if (user) {
           console.log('User is authenticated:', user.uid);
-          const { role } = await fetchUserRole(user.uid, user.email);
+
+          // Retry logic: Firestore might be slow during initial sync
+          let roleData = await fetchUserRole(user.uid, user.email);
+          let retries = 0;
+
+          while (!roleData.role && retries < 2) {
+            console.log(`[Index] Role not found, retrying... (${retries + 1}/2)`);
+            await new Promise(resolve => setTimeout(resolve, 1500)); // Wait 1.5s
+            roleData = await fetchUserRole(user.uid, user.email);
+            retries++;
+          }
+
+          const { role } = roleData;
 
           if (role === 'faculty') {
             router.replace('/faculty-dashboard');
-          } else if (['cr', 'rep', 'class_representative', 'representative', 'class representative'].includes(role)) {
+          } else if (role === 'cr') {
             router.replace('/cr-dashboard');
           } else {
             // Fallback for unknown roles or new users
-            console.log('Unknown role, redirecting to role select:', role);
+            console.log('Unknown role after retries, redirecting to role select:', role);
             router.replace('/role-select');
           }
         } else {

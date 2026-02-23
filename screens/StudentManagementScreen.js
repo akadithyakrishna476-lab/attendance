@@ -66,6 +66,7 @@ const StudentManagementScreen = () => {
   const [yearTabs, setYearTabs] = useState([]);
 
   useEffect(() => {
+    let isMounted = true;
     const fetchYearData = async () => {
       try {
         const ids = ['year1', 'year2', 'year3', 'year4'];
@@ -74,40 +75,38 @@ const StudentManagementScreen = () => {
         for (const id of ids) {
           const docRef = doc(db, 'students', id);
           const snap = await getDoc(docRef);
-          if (snap.exists()) {
-            const data = snap.data();
-            // console.log(data.id || id, data.joiningYear); // Verification Log
-            tabs.push({
-              id: id,
-              yearLevel: data.yearLevel || parseInt(id.replace('year', '')),
-              label: data.label || `Year ${id.replace('year', '')}`,
-              joiningYear: data.joiningYear // Single Source of Truth
-            });
-          } else {
-            // Fallback if doc missing (should not happen per prompt, but safe to handle)
-            const level = parseInt(id.replace('year', ''));
-            tabs.push({
-              id: id,
-              yearLevel: level,
-              label: `Year ${level}`,
-              joiningYear: 'N/A'
-            });
+          if (isMounted) {
+            if (snap.exists()) {
+              const data = snap.data();
+              tabs.push({
+                id: id,
+                yearLevel: data.yearLevel || parseInt(id.replace('year', '')),
+                label: data.label || `Year ${id.replace('year', '')}`,
+                joiningYear: data.joiningYear
+              });
+            } else {
+              const level = parseInt(id.replace('year', ''));
+              tabs.push({
+                id: id,
+                yearLevel: level,
+                label: `Year ${level}`,
+                joiningYear: 'N/A'
+              });
+            }
           }
         }
 
-        // Sort by yearLevel ascending
-        tabs.sort((a, b) => a.yearLevel - b.yearLevel);
-
-        // Final verification log
-        tabs.forEach(t => console.log(t.id, t.joiningYear));
-
-        setYearTabs(tabs);
+        if (isMounted) {
+          tabs.sort((a, b) => a.yearLevel - b.yearLevel);
+          setYearTabs(tabs);
+        }
       } catch (e) {
         console.error('Error fetching year tabs:', e);
       }
     };
 
     fetchYearData();
+    return () => { isMounted = false; };
   }, []);
 
   const getYearTitle = (level) => {
@@ -159,18 +158,19 @@ const StudentManagementScreen = () => {
 
   // Load faculty department info on mount
   useEffect(() => {
-    loadFacultyDepartmentInfo();
-    initAcademicYear();
+    let isMounted = true;
+    loadFacultyDepartmentInfo(isMounted);
+    initAcademicYear(isMounted);
+    return () => { isMounted = false; };
   }, [facultyId]);
 
-  const initAcademicYear = async () => {
+  const initAcademicYear = async (isMounted) => {
     const year = await loadAcademicYear();
-    setAcademicYear(year);
+    if (isMounted) setAcademicYear(year);
   };
 
-  const loadFacultyDepartmentInfo = async () => {
+  const loadFacultyDepartmentInfo = async (isMounted) => {
     if (!facultyId) {
-      console.warn('Faculty ID not available yet');
       return;
     }
     try {
@@ -179,11 +179,10 @@ const StudentManagementScreen = () => {
 
       const [userSnap, facultySnap] = await Promise.all([
         getDoc(userDocRef),
-        getDoc(facultyDocRef).catch((err) => {
-          console.warn('Faculty profile lookup failed (faculty collection)', err?.message || err);
-          return null;
-        })
+        getDoc(facultyDocRef).catch(() => null)
       ]);
+
+      if (!isMounted) return;
 
       const userData = userSnap.exists() ? userSnap.data() : {};
       const facultyData = facultySnap && facultySnap.exists() ? facultySnap.data() : {};
@@ -230,6 +229,7 @@ const StudentManagementScreen = () => {
       setDepartmentCode(resolvedDepartmentCode);
       setDepartmentName(resolvedDepartmentName || resolvedDepartmentCode);
     } catch (error) {
+      if (!isMounted) return;
       if (error.code === 'permission-denied') {
         console.error('Permission denied when loading faculty info:', error);
       } else if (error.message?.includes('offline')) {
@@ -472,40 +472,31 @@ const StudentManagementScreen = () => {
 
   // Load students and CR for current year/class
   useEffect(() => {
+    let isMounted = true;
     if (collegeId && getActiveDepartmentCode()) {
-      // Clear cache and data immediately on year switch/department switch to prevent cross contamination
       cacheRef.current[cacheKeyFor(selectedYear)] = null;
       setStudents([]);
       setClassRepresentatives({ cr1: null, cr2: null });
       setSpreadsheetGridData([]);
-      // Force reload from Firestore (single source of truth)
-      loadStudentsAndCR(true);
+      loadStudentsAndCR(isMounted, true);
     }
+    return () => { isMounted = false; };
   }, [selectedYear, collegeId, departmentId, departmentCode]);
 
-  const loadStudentsAndCR = async (forceReload = false) => {
+  const loadStudentsAndCR = async (isMounted, forceReload = false) => {
     const dept = getActiveDepartmentCode();
     if (!collegeId || !dept) return;
     const yearKey = selectedYear;
     const cacheKey = cacheKeyFor(yearKey);
     try {
-      // Use cached data if available and not forcing reload
-      if (!forceReload && cacheRef.current[cacheKey]) {
-        const cached = cacheRef.current[cacheKey];
-        setStudents(cached.students || []);
-        setClassRepresentatives(cached.classRepresentatives || { cr1: null, cr2: null });
-        // Still refresh in background to keep cache fresh
-        setTimeout(() => loadStudentsAndCR(true), 0);
-        return;
-      }
-
-      setLoading(true);
+      if (isMounted) setLoading(true);
 
       // Load students from year + department specific collection
       const { students: deptStudentsPath, reps: deptCRPath } = buildDeptPaths(selectedYear);
       const deptStudentsRef = collection(db, deptStudentsPath);
       const snapshot = await getDocs(deptStudentsRef);
 
+      if (!isMounted) return;
 
 
       // Filter students to only show those with the correct academic_year
@@ -558,42 +549,46 @@ const StudentManagementScreen = () => {
 
   // Load spreadsheet data when student view is shown
   useEffect(() => {
+    let isMounted = true;
     if (showStudentView && collegeId && getActiveDepartmentCode()) {
-      loadSpreadsheetData();
+      loadSpreadsheetData(isMounted);
     }
+    return () => { isMounted = false; };
   }, [showStudentView, selectedYear, collegeId, departmentId, departmentCode]);
 
   // Fetch fresh year-wise student data when CR view is shown (single source of truth from Firestore)
   useEffect(() => {
+    let isMounted = true;
     if (showCRView && collegeId && getActiveDepartmentCode()) {
-      // Force fresh data load from Firestore for the selected year
       cacheRef.current[cacheKeyFor(selectedYear)] = null;
-      loadStudentsAndCR(true);
+      loadStudentsAndCR(isMounted, true);
     }
+    return () => { isMounted = false; };
   }, [showCRView, selectedYear, collegeId, departmentId, departmentCode]);
 
-  const loadSpreadsheetData = async () => {
+  const loadSpreadsheetData = async (isMounted) => {
     const dept = getActiveDepartmentCode();
     if (!collegeId || !dept || !selectedYear) {
-      // Initialize with empty rows
-      const emptyRows = Array.from({ length: INITIAL_ROWS }, (_, i) => ({
-        id: `row_${i}`,
-        rollNo: '',
-        name: '',
-        email: '',
-        phone: '',
-      }));
-      setSpreadsheetGridData(emptyRows);
+      if (isMounted) {
+        const emptyRows = Array.from({ length: INITIAL_ROWS }, (_, i) => ({
+          id: `row_${i}`,
+          rollNo: '',
+          name: '',
+          email: '',
+          phone: '',
+        }));
+        setSpreadsheetGridData(emptyRows);
+      }
       return;
     }
 
     try {
-      setLoading(true);
-      console.log('📂 Loading students from year:', selectedYear, 'department:', dept);
+      if (isMounted) setLoading(true);
       const { students: deptStudentsPath } = buildDeptPaths(selectedYear);
       const deptStudentsRef = collection(db, deptStudentsPath);
       const snapshot = await getDocs(deptStudentsRef);
-      console.log('📊 Found', snapshot.docs.length, 'student documents for year', selectedYear);
+
+      if (!isMounted) return;
 
       const existingStudents = snapshot.docs.map(d => ({
         id: d.id,
@@ -1689,6 +1684,7 @@ const StudentManagementScreen = () => {
         departmentName: departmentName || dept,
         assignedAt: serverTimestamp(),
         assignedBy: facultyId,
+        facultyId: facultyId, // Explicit field for easier querying
         active: true,
         slot: slot,
         password: tempPasswordForAlert || (resetEmailSent ? 'PASSWORD_RESET_REQUIRED' : '(existing account)'),
@@ -1705,6 +1701,7 @@ const StudentManagementScreen = () => {
           role: 'cr',
           role_level: 'cr',
           isCR: true,
+          isRepresentative: true, // Standardized flag
           active: true,
           collegeId,
           departmentCode: dept,
