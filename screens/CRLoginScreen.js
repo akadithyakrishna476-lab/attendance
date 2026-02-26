@@ -17,7 +17,9 @@ import {
   View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { getJoiningYearForLevel } from '../constants/academicYear';
 import { auth, db } from '../firebase/firebaseConfig';
+import { resolveDeptCode } from '../utils/todoHelpers';
 
 const CRLoginScreen = () => {
   const router = useRouter();
@@ -117,16 +119,20 @@ const CRLoginScreen = () => {
         }
 
         if (isCRFlag || isCRRole || foundCR) {
+          const yearLevel = parseInt((foundYear || '').replace('year_', '') || 1, 10);
+          const computedJoiningYear = getJoiningYearForLevel(yearLevel);
+
           const crData = {
             id: userUid,
             name: foundCR?.name || foundCR?.studentName || userData.name || userEmail || '',
             email: normalizedEmail,
             year: foundYear, // Correct Year from DB
-            currentYear: parseInt((foundYear || '').replace('year_', '') || 1, 10),
+            currentYear: yearLevel,
+            joiningYear: computedJoiningYear,
             departmentName: foundDept,
             departmentId: foundDeptId,
             isCR: true,
-            role: 'class_representative', // Normalize to standard
+            role: 'class_representative',
             studentId: foundCR?.studentId || userData.studentId || ''
           };
 
@@ -217,10 +223,93 @@ const CRLoginScreen = () => {
         return;
       }
 
-      // Step 3: Access granted - store CR data
-      console.log('✅ CR access validated successfully');
-
+      // Step 3: Check if this UID is the currently assigned rep
+      console.log('🔒 Checking settings/currentRep for access gate...');
       const crData = validation.crData;
+      const deptCode = resolveDeptCode(crData.departmentId || '');
+      const jy = (crData.year || '').replace('year_', '');
+      // Compute joining year from year level
+      const currentAcademicYear = new Date().getFullYear();
+      const yearLevel = parseInt(jy, 10) || 1;
+      const estimatedJY = (currentAcademicYear - (yearLevel - 1)).toString();
+      const batchKey = `${deptCode}_${estimatedJY}`;
+
+      try {
+        const settingsSnap = await getDoc(doc(db, 'settings', 'currentRep'));
+        if (settingsSnap.exists()) {
+          const settingsData = settingsSnap.data();
+          const allowedReps = settingsData[batchKey] || [];
+          const isAllowed = allowedReps.some(r => r.uid === user.uid);
+
+          if (!isAllowed && allowedReps.length > 0) {
+            console.error('❌ UID not in currentRep list for', batchKey);
+            await signOut(auth);
+            Alert.alert(
+              'Invalid Access',
+              'Only the current representative can log in. Please contact your faculty advisor.'
+            );
+            setLoading(false);
+            return;
+          }
+          if (isAllowed) {
+            console.log('✅ UID is in the allowed currentRep list for', batchKey);
+          } else {
+            // No entries for this batch key yet — fall through to live check
+            console.log('⚠️ No entries in currentRep for', batchKey, '— doing live check...');
+          }
+        } else {
+          console.log('⚠️ settings/currentRep not found — doing live Firestore check...');
+        }
+
+        // Live fallback: verify UID exists as active rep in classrepresentative
+        // Try multiple UID fields (authUid, userId) AND email match
+        const yearBuckets = ['year_1', 'year_2', 'year_3', 'year_4'];
+        let foundActiveRep = false;
+        const userEmail = user.email?.toLowerCase().trim();
+
+        for (const bucket of yearBuckets) {
+          if (foundActiveRep) break;
+          try {
+            const crRef = collection(db, 'classrepresentative', bucket, `department_${deptCode}`);
+            // First try authUid
+            let snap = await getDocs(query(crRef, where('active', '==', true), where('authUid', '==', user.uid)));
+            if (!snap.empty) { foundActiveRep = true; break; }
+            // Try userId field
+            snap = await getDocs(query(crRef, where('active', '==', true), where('userId', '==', user.uid)));
+            if (!snap.empty) { foundActiveRep = true; break; }
+            // Fallback: match by email
+            if (userEmail) {
+              snap = await getDocs(query(crRef, where('active', '==', true), where('email', '==', userEmail)));
+              if (!snap.empty) { foundActiveRep = true; break; }
+            }
+          } catch (e) { /* subcollection doesn't exist */ }
+        }
+
+        if (!foundActiveRep) {
+          console.log('🚫 UID/email not found as active rep in classrepresentative collection');
+          await signOut(auth);
+          Alert.alert(
+            'Invalid Access',
+            'Only the current representative can log in. Please contact your faculty advisor.'
+          );
+          setLoading(false);
+          return;
+        }
+        console.log('✅ Live check passed — UID is an active rep');
+      } catch (gateErr) {
+        console.warn('⚠️ Could not check currentRep gate:', gateErr.message);
+        // On error, deny access by default
+        await signOut(auth);
+        Alert.alert(
+          'Access Error',
+          'Could not verify your representative status. Please try again.'
+        );
+        setLoading(false);
+        return;
+      }
+
+      // Step 4: Access granted - store CR data
+      console.log('✅ CR access validated successfully');
 
       // Store CR session data
       await AsyncStorage.setItem('userRole', 'class_representative');
@@ -238,19 +327,9 @@ const CRLoginScreen = () => {
         uid: user.uid
       });
 
-      Alert.alert(
-        'Login Successful',
-        `Welcome ${crData.name}!\n\nYear: ${crData.year}\nDepartment: ${crData.departmentName}`,
-        [
-          {
-            text: 'Continue',
-            onPress: () => {
-              setLoading(false);
-              router.replace('/cr-dashboard');
-            }
-          }
-        ]
-      );
+      // Navigate directly to dashboard
+      setLoading(false);
+      router.replace('/cr-dashboard');
 
     } catch (error) {
       // Only log unexpected errors

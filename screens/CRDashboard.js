@@ -385,6 +385,7 @@ const CRDashboard = () => {
     { title: 'Password Sharing', icon: 'key', color: '#1f6feb', screen: '/password-sharing', description: 'Share temp passwords' },
     { title: 'Task Assignments', icon: 'clipboard', color: '#e67e22', screen: '/cr-task-assignment', description: 'View assigned tasks' },
     { title: 'Due List', icon: 'receipt', color: '#2c7fb8', screen: '/cr-due-list', description: 'View dues status' },
+    { title: 'Module Coverage', icon: 'book', color: '#8e44ad', screen: '/module-coverage', description: 'Track module progress' },
   ];
 
   return (

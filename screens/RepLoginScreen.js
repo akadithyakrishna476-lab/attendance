@@ -1,7 +1,9 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import { sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { collectionGroup, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -12,9 +14,8 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from 'firebase/auth';
-import { collection, collectionGroup, getDocs, query, where } from 'firebase/firestore';
 import { auth, db } from '../firebase/firebaseConfig';
+import { resolveDeptCode } from '../utils/todoHelpers';
 
 const RepLoginScreen = () => {
   const [email, setEmail] = useState('');
@@ -40,7 +41,7 @@ const RepLoginScreen = () => {
       // Use collectionGroup to search across all departments for this year
       const allCRsRef = collectionGroup(db, 'classRepresentatives');
       const repQuery = query(
-        allCRsRef, 
+        allCRsRef,
         where('email', '==', normalizedEmail),
         where('year', '==', yearId)
       );
@@ -126,7 +127,88 @@ const RepLoginScreen = () => {
         return;
       }
 
-      console.log('💾 Step 3: Saving session and navigating to dashboard...');
+      // Step 3: Check if this UID is the currently assigned rep
+      console.log('🔒 Checking settings/currentRep for access gate...');
+      const deptCode = resolveDeptCode(repData.departmentId || repData.department || '');
+      const jyRaw = (repData.joiningYear || repData.year || '').toString().replace(/[^0-9]/g, '');
+      // If joiningYear looks like a year level (1-4), compute actual joining year
+      let estimatedJY = jyRaw;
+      if (parseInt(jyRaw, 10) <= 4) {
+        const currentAcademicYear = new Date().getFullYear();
+        estimatedJY = (currentAcademicYear - (parseInt(jyRaw, 10) - 1)).toString();
+      }
+      const batchKey = `${deptCode}_${estimatedJY}`;
+
+      try {
+        const settingsSnap = await getDoc(doc(db, 'settings', 'currentRep'));
+        if (settingsSnap.exists()) {
+          const settingsData = settingsSnap.data();
+          const allowedReps = settingsData[batchKey] || [];
+          const isAllowed = allowedReps.some(r => r.uid === userCredential.user.uid);
+
+          if (!isAllowed && allowedReps.length > 0) {
+            console.error('❌ UID not in currentRep list for', batchKey);
+            await safeSignOut();
+            Alert.alert(
+              'Invalid Access',
+              'Only the current representative can log in. Please contact your faculty advisor.'
+            );
+            return;
+          }
+          if (isAllowed) {
+            console.log('✅ UID is in the allowed currentRep list for', batchKey);
+          } else {
+            console.log('⚠️ No entries in currentRep for', batchKey, '— doing live check...');
+          }
+        } else {
+          console.log('⚠️ settings/currentRep not found — doing live Firestore check...');
+        }
+
+        // Live fallback: verify UID exists as active rep in classrepresentative
+        // Try multiple UID fields (authUid, userId) AND email match
+        const yearBuckets = ['year_1', 'year_2', 'year_3', 'year_4'];
+        let foundActiveRep = false;
+        const userEmail = normalizedEmail;
+
+        for (const bucket of yearBuckets) {
+          if (foundActiveRep) break;
+          try {
+            const crRef = collection(db, 'classrepresentative', bucket, `department_${deptCode}`);
+            // First try authUid
+            let snap = await getDocs(query(crRef, where('active', '==', true), where('authUid', '==', userCredential.user.uid)));
+            if (!snap.empty) { foundActiveRep = true; break; }
+            // Try userId field
+            snap = await getDocs(query(crRef, where('active', '==', true), where('userId', '==', userCredential.user.uid)));
+            if (!snap.empty) { foundActiveRep = true; break; }
+            // Fallback: match by email
+            if (userEmail) {
+              snap = await getDocs(query(crRef, where('active', '==', true), where('email', '==', userEmail)));
+              if (!snap.empty) { foundActiveRep = true; break; }
+            }
+          } catch (e) { /* subcollection doesn't exist */ }
+        }
+
+        if (!foundActiveRep) {
+          console.log('🚫 UID/email not found as active rep in classrepresentative collection');
+          await safeSignOut();
+          Alert.alert(
+            'Invalid Access',
+            'Only the current representative can log in. Please contact your faculty advisor.'
+          );
+          return;
+        }
+        console.log('✅ Live check passed — UID is an active rep');
+      } catch (gateErr) {
+        console.warn('⚠️ Could not check currentRep gate:', gateErr.message);
+        await safeSignOut();
+        Alert.alert(
+          'Access Error',
+          'Could not verify your representative status. Please try again.'
+        );
+        return;
+      }
+
+      console.log('💾 Step 4: Saving session and navigating to dashboard...');
       await AsyncStorage.setItem('userRole', 'rep');
       await AsyncStorage.setItem('userEmail', normalizedEmail);
       await AsyncStorage.setItem('userId', userCredential.user.uid);

@@ -26,6 +26,7 @@ import { auth, db } from '../firebase/firebaseConfig';
 import {
   buildStaffAdvisorsArray,
   getBatchAdvisors,
+  getBatchRepsListener, // Added
   getTodoCollectionRef,
   getTodoDocRef,
   resolveDeptCode,
@@ -128,13 +129,6 @@ const TodoListScreen = () => {
           const facultyDept = resolveDeptCode(facultyDeptRaw, data.departmentName || '');
           setAdvisorDept(facultyDept);
 
-          // Fetch connected reps for faculty
-          const saRef = doc(db, 'staffAdvisors', user.uid);
-          const saSnap = await getDoc(saRef);
-          if (saSnap.exists()) {
-            setConnectedReps(saSnap.data().advisedReps || []);
-          }
-
           setupRealtimeSubscriptions(user.uid, data.advisorJoiningYear, facultyDept);
         } else {
           console.warn('[TodoList] Faculty user is not a Staff Advisor or missing batch year');
@@ -209,20 +203,22 @@ const TodoListScreen = () => {
     const resolvedDept = resolveDeptCode(dept || userData?.departmentId || userData?.department);
     const yearStr = year ? year.toString() : 'UNKNOWN';
 
-    console.log('[TodoList] Task Filter Debug:', {
-      resolvedDept,
-      yearStr,
-      currentUserUid: auth.currentUser?.uid,
-      userRole
-    });
+    // 1. If faculty, sync connected reps in real-time
+    let unsubReps = () => { };
+    if (userRole === 'faculty') {
+      unsubReps = getBatchRepsListener(resolvedDept, yearStr, (reps) => {
+        console.log(`[TodoList] Sync: Found ${reps.length} active reps for batch ${yearStr}`);
+        setConnectedReps(reps);
+      });
+    }
 
-    // Use new collection structure
+    // 2. Subscribe to Tasks
     const todoCollectionRef = getTodoCollectionRef(resolvedDept, yearStr);
 
     if (!todoCollectionRef) {
       console.error('[TodoList] Failed to create todo collection reference');
       setLoading(false);
-      return () => { };
+      return () => { unsubReps(); };
     }
 
     console.log('[TodoList] Subscribing to collection: todo/' + resolvedDept + '/' + yearStr);
@@ -242,7 +238,10 @@ const TodoListScreen = () => {
       setLoading(false);
     });
 
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      unsubReps();
+    };
   };
 
   const handleAddTask = async () => {
@@ -651,6 +650,8 @@ const TodoListScreen = () => {
     </View>
   );
 
+  const pendingCount = tasks.filter(t => !t.completed).length;
+  const completedCount = tasks.filter(t => t.completed).length;
   const displayTasks = getFilteredAndSortedTasks();
   if (loading) {
     return (

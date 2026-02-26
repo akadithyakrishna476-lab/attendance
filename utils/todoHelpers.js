@@ -1,4 +1,4 @@
-import { collection, doc, getDocs } from 'firebase/firestore';
+import { collection, doc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
 
 /**
@@ -192,9 +192,10 @@ export const buildStaffAdvisorsArray = (advisorData, facultyId) => {
 };
 
 /**
- * Fetches all staff advisors for a specific batch
+ * Fetches all staff advisors for a specific batch (Dynamic Mapping)
  * @param {string|number} joiningYear - Joining year
  * @param {string} department - Department identifier
+ * @param {string} currentUserId - Current user UID (for logging/filtering if needed)
  * @param {string} departmentName - Fallback department name
  * @returns {Promise<Array>} List of advisor objects {id, name}
  */
@@ -204,8 +205,9 @@ export const getBatchAdvisors = async (joiningYear, department, currentUserId, d
     try {
         const targetYearStr = joiningYear.toString().replace(/[^0-9]/g, '');
         const targetYearNum = parseInt(targetYearStr, 10);
+        const targetDeptCode = resolveDeptCode(department, departmentName);
 
-        // Fetch from staffAdvisors - direct source of truth for mapping
+        // Fetch from staffAdvisors - Filtered by department and year
         const saRef = collection(db, 'staffAdvisors');
         const snapshot = await getDocs(saRef);
 
@@ -213,43 +215,86 @@ export const getBatchAdvisors = async (joiningYear, department, currentUserId, d
         snapshot.forEach(docSnap => {
             const d = docSnap.data();
 
-            // Match joiningYear (Type-safe comparison)
+            // Match joiningYear
             const dYearRaw = (d.joiningYear || d.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
             const dYearNum = parseInt(dYearRaw, 10);
             if (isNaN(dYearNum) || dYearNum !== targetYearNum) return;
 
-            let isMatch = false;
+            // Match Department
+            const dDeptRaw = d.departmentId || d.departmentCode || d.department || '';
+            const dDept = resolveDeptCode(dDeptRaw, d.departmentName || '');
 
-            // Match Logic Rule 1: Explicit repId link (for the current log-in user)
-            if (currentUserId) {
-                const topRepId = d.repId || d.assignedClassRepId;
-                if (topRepId === currentUserId) {
-                    isMatch = true;
-                } else if (Array.isArray(d.advisedReps)) {
-                    isMatch = d.advisedReps.some(rep => (rep.repId || rep.id) === currentUserId);
-                }
-            } else {
-                // If no UID (e.g. general batch lookup), filter by department
-                const targetDeptCode = resolveDeptCode(department, departmentName);
-                const dDeptRaw = d.departmentId || d.departmentCode || d.department || '';
-                const dDept = resolveDeptCode(dDeptRaw, d.departmentName || '');
-                if (dDept === targetDeptCode) isMatch = true;
-            }
-
-            if (isMatch) {
+            if (dDept === targetDeptCode) {
                 advisors.push({
                     id: docSnap.id,
-                    name: d.advisorName || d.name || 'Staff Advisor'
+                    name: d.advisorName || d.name || 'Staff Advisor',
+                    email: d.email || ''
                 });
             }
         });
 
-        console.log(`[getBatchAdvisors] Found ${advisors.length} advisors matching year=${targetYearStr} for user=${currentUserId || 'ANY'}`);
+        console.log(`[getBatchAdvisors] Found ${advisors.length} advisors for batch: Year=${targetYearStr}, Dept=${targetDeptCode}`);
         return advisors;
     } catch (error) {
-        console.error('[TodoHelpers] Error fetching advisors:', error);
+        console.error('[TodoHelpers] Error fetching batch advisors:', error);
         return [];
     }
+};
+
+/**
+ * Real-time listener for Class Representatives of a specific batch (Index-Free Version)
+ * @param {string} departmentId - Department code
+ * @param {string|number} joiningYear - Joining year (e.g., 2023)
+ * @param {Function} callback - Success callback
+ * @returns {Function} Unsubscribe function
+ */
+export const getBatchRepsListener = (departmentId, joiningYear, callback) => {
+    const deptCode = resolveDeptCode(departmentId);
+    const targetYearStr = joiningYear?.toString().trim();
+
+    if (!deptCode || !targetYearStr) {
+        console.warn('[TodoHelpers] Missing dept or year for reps listener');
+        return () => { };
+    }
+
+    // Instead of collectionGroup (which requires indexes), we listen to the 4 fixed year buckets
+    const yearBuckets = ['year_1', 'year_2', 'year_3', 'year_4'];
+    let allRepsMap = {}; // Cache results by bucket to aggregate properly
+
+    const unsubs = yearBuckets.map(bucket => {
+        const path = `classrepresentative/${bucket}/department_${deptCode}`;
+        const q = query(collection(db, path), where('active', '==', true));
+
+        return onSnapshot(q, (snapshot) => {
+            // Filter by joiningYear in client to avoid composite index requirements
+            const filteredReps = snapshot.docs
+                .map(doc => ({
+                    id: doc.id,
+                    ...doc.data(),
+                    repId: doc.data().authUid || doc.data().userId || doc.data().uid || doc.id
+                }))
+                .filter(rep => {
+                    const repYear = (rep.joiningYear || '').toString().trim();
+                    // Match either the 4-digit year (2023) or the bucket string if legacy
+                    return repYear === targetYearStr || repYear === bucket;
+                });
+
+            allRepsMap[bucket] = filteredReps;
+
+            // Aggregate all buckets and fire callback
+            const aggregated = Object.values(allRepsMap).flat();
+            callback(aggregated);
+        }, (error) => {
+            // Some buckets might not exist yet, ignore those errors
+            if (error.code !== 'permission-denied' && error.code !== 'not-found') {
+                console.warn(`[TodoHelpers] Reps listener error for ${bucket}:`, error.message);
+            }
+        });
+    });
+
+    return () => {
+        unsubs.forEach(unsub => unsub());
+    };
 };
 
 /**

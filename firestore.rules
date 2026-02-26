@@ -118,6 +118,40 @@ service cloud.firestore {
       }
     }
 
+    // Module Progress collection (LEGACY — kept for backward compat)
+    // moduleProgress/{classId}/subjects/{subjectId}
+    match /moduleProgress/{classId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+      
+      match /subjects/{subjectId} {
+        allow read: if isAuthenticated();
+        allow write: if isAuthenticated();
+      }
+    }
+
+    // Module Coverage collection (NEW — unified path)
+    // moduleCoverage/{compositeId}/subjects/{subjectId}
+    match /moduleCoverage/{compositeId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+
+      match /subjects/{subjectId} {
+        allow read: if isAuthenticated();
+        allow write: if isAuthenticated();
+      }
+    }
+
+    // Timetable collection (read-only for all authenticated users)
+    match /timetable/{department}/{year}/{day} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+      match /slots/{slotId} {
+        allow read: if isAuthenticated();
+        allow write: if isAuthenticated();
+      }
+    }
+
     // Add other existing collection rules here...
   }
 }

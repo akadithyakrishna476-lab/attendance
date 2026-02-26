@@ -3,8 +3,9 @@
  * Helps re-enable disabled CR accounts with proper validation
  */
 
-import { collection, doc, getDoc, getDocs, query, updateDoc, where, writeBatch, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, getDocs, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
+import { syncAdvisorRepMapping, updateCurrentRepSetting } from './crManagement';
 
 /**
  * Year mapping helper
@@ -137,7 +138,13 @@ export const reactivateCRAccount = async (crEmail, yearLevel, department) => {
       console.warn('⚠️ Nested structure update skipped (may not exist):', nestedError.message);
     }
 
+    // STEP 8: Sync advisedReps in staffAdvisors with latest active CRs
+    const syncYearKey = `year_${yearLevel}`;
+    await syncAdvisorRepMapping(syncYearKey, department);
+
+    // STEP 9: Update settings/currentRep so reactivated rep can login
     const joiningYear = getJoiningYearForLevel(yearLevel);
+    await updateCurrentRepSetting(department, joiningYear);
 
     return {
       success: true,
@@ -154,7 +161,6 @@ export const reactivateCRAccount = async (crEmail, yearLevel, department) => {
         canNowLogin: true
       }
     };
-
   } catch (error) {
     console.error('❌ CR reactivation failed:', error.message);
     return {

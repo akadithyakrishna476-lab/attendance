@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { signOut } from 'firebase/auth';
-import { collectionGroup, doc, getDoc, query, where } from 'firebase/firestore';
+import { collection, collectionGroup, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
@@ -14,7 +14,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
 import { getYearDisplayLabel } from '../utils/academicYearManager';
-import { getBatchAdvisors } from '../utils/todoHelpers';
+import { resolveDeptCode } from '../utils/todoHelpers';
 
 const menuItems = [
   {
@@ -41,7 +41,20 @@ const RepDashboard = () => {
   // Load rep assignment data when dashboard is focused
   useFocusEffect(
     useCallback(() => {
-      loadRepData();
+      let advisorUnsub = null;
+
+      const initDashboard = async () => {
+        advisorUnsub = await loadRepData();
+      };
+
+      initDashboard();
+
+      return () => {
+        if (advisorUnsub) {
+          console.log('[RepDashboard] Cleaning up advisor listener');
+          advisorUnsub();
+        }
+      };
     }, [])
   );
 
@@ -107,8 +120,9 @@ const RepDashboard = () => {
       const userId = auth.currentUser?.uid;
       const cachedRep = await AsyncStorage.getItem('repInfo');
       const profile = cachedRep ? JSON.parse(cachedRep) : null;
-      await fetchAdvisorDetails(userId, profile || repInfo);
+      const unsub = await fetchAdvisorDetails(userId, profile || repInfo);
       setLoading(false);
+      return unsub;
     }
   };
 
@@ -120,13 +134,30 @@ const RepDashboard = () => {
       const deptId = currentProfile.departmentId || currentProfile.departmentCode || currentProfile.department || '';
       const deptName = currentProfile.departmentName || currentProfile.department || '';
 
-      if (!targetYearStr) return;
+      if (!targetYearStr || !deptId) return;
 
-      // Use the centralized helper which now queries the staffAdvisors collection
-      const advisors = await getBatchAdvisors(targetYearStr, deptId, uid, deptName);
-      const uniqueAdvisors = [...new Set(advisors.map(a => a.name))].filter(Boolean).join(', ');
+      const targetDeptCode = resolveDeptCode(deptId, deptName);
 
-      setAdvisorName(uniqueAdvisors || 'Not assigned');
+      // STEP 3: Dynamic Real-time Advisor Mapping
+      const saRef = collection(db, 'staffAdvisors');
+      // We listen for all advisors assigned to this batch (Dept + Year)
+      const unsub = onSnapshot(saRef, (snapshot) => {
+        const advisors = [];
+        snapshot.forEach(docSnap => {
+          const d = docSnap.data();
+          const dYearRaw = (d.joiningYear || d.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
+          const dDept = resolveDeptCode(d.departmentId || d.departmentCode || d.department || '', d.departmentName || '');
+
+          if (dYearRaw === targetYearStr && dDept === targetDeptCode) {
+            advisors.push(d.advisorName || d.name || 'Staff Advisor');
+          }
+        });
+
+        const uniqueAdvisors = [...new Set(advisors)].filter(Boolean).join(', ');
+        setAdvisorName(uniqueAdvisors || 'Not assigned');
+      });
+
+      return unsub;
     } catch (e) {
       console.warn('[RepDashboard] Advisor fetch error:', e);
       setAdvisorName('Not assigned');

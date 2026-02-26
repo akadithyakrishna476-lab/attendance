@@ -31,9 +31,11 @@ import {
   View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { getCurrentAcademicYear } from '../constants/academicYear';
 import { auth, db } from '../firebase/firebaseConfig';
 import { loadAcademicYear } from '../utils/academicYearManager';
-import { buildStaffAdvisorsArray, getBatchAdvisors, getTodoCollectionRef, getTodoDocRef, resolveDeptCode } from '../utils/todoHelpers';
+import { standardizeBatch, standardizeDept, standardizeYear, subscribeTimetableSubjects, subscribeToModuleCoverage, syncSubjectsFromTimetable } from '../utils/moduleProgressService';
+import { buildStaffAdvisorsArray, getBatchAdvisors, getBatchRepsListener, getTodoCollectionRef, getTodoDocRef, resolveDeptCode } from '../utils/todoHelpers';
 
 const StaffAdvisorScreen = () => {
   const navigation = useNavigation();
@@ -85,6 +87,11 @@ const StaffAdvisorScreen = () => {
   const flatListRef = useRef(null);
   const isMounted = useRef(true);
   const subscriptionsRef = useRef([]);
+
+  // Module Coverage State
+  const [moduleProgressData, setModuleProgressData] = useState([]);
+  const [moduleLoading, setModuleLoading] = useState(false);
+  const moduleUnsubRef = useRef(null);
 
   useEffect(() => {
     const init = async () => {
@@ -305,77 +312,9 @@ const StaffAdvisorScreen = () => {
 
   const autoConnectReps = async (year, department) => {
     if (!year) return;
-
-    try {
-      if (isMounted.current) setConnectionStatus('connecting');
-
-      const targetYearStr = year.toString().replace(/[^0-9]/g, '');
-      const currentFacultyId = auth.currentUser?.uid;
-
-      // Primary Source: Query staffAdvisors collection for THIS advisor
-      const saRef = collection(db, 'staffAdvisors');
-      const q1 = query(saRef, where('advisorId', '==', currentFacultyId));
-      const q2 = query(saRef, where('facultyId', '==', currentFacultyId));
-
-      const [snap1, snap2] = await Promise.all([getDocs(q1), getDocs(q2)]);
-
-      let foundRepsList = [];
-      const mergedDocs = [...snap1.docs];
-      snap2.forEach(d => {
-        if (!mergedDocs.some(md => md.id === d.id)) mergedDocs.push(d);
-      });
-
-      // Also check if doc ID is current UID
-      if (!mergedDocs.some(d => d.id === currentFacultyId)) {
-        const selfDoc = await getDoc(doc(db, 'staffAdvisors', currentFacultyId));
-        if (selfDoc.exists()) mergedDocs.push(selfDoc);
-      }
-
-      mergedDocs.forEach(docSnap => {
-        const data = docSnap.data();
-
-        // Must match the joiningYear (Type-safe comparison)
-        const dYearRaw = (data.joiningYear || data.advisorJoiningYear || '').toString().replace(/[^0-9]/g, '');
-        if (dYearRaw !== targetYearStr) return;
-
-        // Use the advisedReps array if it exists
-        if (Array.isArray(data.advisedReps)) {
-          const filtered = data.advisedReps.map(rep => ({
-            id: rep.repId || rep.id,
-            name: rep.repName || rep.name || 'Class Representative',
-            joiningYear: targetYearStr,
-            departmentId: rep.departmentId || department
-          }));
-          foundRepsList = [...foundRepsList, ...filtered];
-        }
-
-        // Fallback to legacy single-rep fields
-        if (data.assignedClassRepId) {
-          foundRepsList.push({
-            id: data.assignedClassRepId,
-            name: data.assignedClassRepName || 'Class Representative',
-            joiningYear: targetYearStr,
-            departmentId: data.departmentId || department
-          });
-        }
-      });
-
-      // Deduplicate reps by ID
-      const finalReps = Array.from(new Map(foundRepsList.map(r => [r.id, r])).values());
-
-      if (!isMounted.current) return;
-      setConnectedReps(finalReps);
-      setConnectionStatus(finalReps.length > 0 ? 'connected' : 'awaiting');
-
-      if (finalReps.length > 0) {
-        const yearId = buildYearId(year);
-        setupRealtimeSubscriptions(currentFacultyId, yearId, department);
-      }
-
-    } catch (error) {
-      console.error('[StaffAdvisor] Error in auto-connection:', error);
-      if (isMounted.current) setConnectionStatus('awaiting');
-    }
+    const yearId = buildYearId(year);
+    // Real-time listener handled in setupRealtimeSubscriptions
+    setupRealtimeSubscriptions(auth.currentUser?.uid, yearId, department);
   };
 
 
@@ -386,7 +325,6 @@ const StaffAdvisorScreen = () => {
     }
 
     // Resolve department code
-    // Pass department Name if available to ensure UUIDs are resolved to Standard Codes (e.g. IT)
     const deptName = userData?.departmentName || userData?.deptName || '';
     const resolvedDept = resolveDeptCode(
       deptParam || advisorDept || userData?.departmentId || userData?.department,
@@ -394,14 +332,21 @@ const StaffAdvisorScreen = () => {
     );
     const yearStr = (year || '').toString().replace('year_', '');
 
-    console.log('[StaffAdvisor] Subscribing to todos:', { dept: resolvedDept, year: yearStr });
+    console.log('[StaffAdvisor] Subscribing to batch data:', { dept: resolvedDept, year: yearStr });
 
-    // Subscribe to Tasks using the new collection structure
+    // 1. Subscribe to Class Representatives (Dynamic Sync)
+    const unsubReps = getBatchRepsListener(resolvedDept, yearStr, (reps) => {
+      if (!isMounted.current) return;
+      console.log(`[StaffAdvisor] Sync: Found ${reps.length} active reps for batch ${yearStr}`);
+      setConnectedReps(reps);
+      setConnectionStatus(reps.length > 0 ? 'connected' : 'awaiting');
+    });
+
+    // 2. Subscribe to Tasks using the new collection structure
     const todoCollectionRef = getTodoCollectionRef(resolvedDept, yearStr);
-
     if (!todoCollectionRef) {
       console.error('[StaffAdvisor] Failed to create todo collection reference');
-      return () => { };
+      return () => { unsubReps(); };
     }
 
     // Clear existing subs
@@ -424,7 +369,7 @@ const StaffAdvisorScreen = () => {
       console.error('[StaffAdvisor] Tasks subscription error:', error);
     });
 
-    // Subscribe to Chat (Shared by department and year)
+    // 3. Subscribe to Chat
     const chatQuery = query(
       collection(db, 'staffAdvisorChats'),
       where('department', '==', resolvedDept),
@@ -442,9 +387,10 @@ const StaffAdvisorScreen = () => {
       console.error('[StaffAdvisor] Chat subscription error:', error);
     });
 
-    subscriptionsRef.current = [unsubTasks, unsubChat];
+    subscriptionsRef.current = [unsubReps, unsubTasks, unsubChat];
 
     return () => {
+      unsubReps();
       unsubTasks();
       unsubChat();
     };
@@ -1031,6 +977,193 @@ const StaffAdvisorScreen = () => {
     </View>
   );
 
+  // Subscribe to module progress when Modules tab is selected
+  useEffect(() => {
+    let timetableUnsub = null;
+    let progressUnsub = null;
+
+    if (activeTab !== 'modules' || !advisorDept || !advisorJoiningYear) {
+      if (moduleUnsubRef.current) {
+        moduleUnsubRef.current();
+        moduleUnsubRef.current = null;
+      }
+      setModuleProgressData([]);
+      return;
+    }
+
+    setModuleLoading(true);
+    const deptCode = standardizeDept(resolveDeptCode(advisorDept, userData?.departmentName || ''));
+    const batch = standardizeBatch(advisorJoiningYear);
+    const semester = '_default'; // StaffAdvisor shows all; can be refined later
+
+    // Calculate current year level for timetable sync
+    const currentAcademicYear = getCurrentAcademicYear();
+    const level = (currentAcademicYear - parseInt(advisorJoiningYear)) + 1;
+    const advisorYear = standardizeYear(level);
+
+    console.log(`[StaffAdvisor] Syncing Module Coverage for Dept=${deptCode}, Year=${advisorYear}, Batch=${batch}`);
+
+    // 1. Subscribe to timetable subjects
+    timetableUnsub = subscribeTimetableSubjects(deptCode, advisorYear, null, batch, null, async (subjects) => {
+      if (!isMounted.current) return;
+
+      // Auto-create moduleCoverage docs for new subjects
+      await syncSubjectsFromTimetable(deptCode, advisorYear, batch, semester, subjects);
+
+      // 2. Subscribe to module coverage
+      if (progressUnsub) progressUnsub();
+
+      progressUnsub = subscribeToModuleCoverage(deptCode, advisorYear, batch, semester, (pData) => {
+        if (!isMounted.current) return;
+
+        // Match coverage data with timetable subjects
+        const combined = subjects.map(sub => {
+          const prog = pData.find(p => p.id === sub.id) || {};
+          return {
+            ...sub,
+            ...prog,
+            completedCount: prog.completedCount || 0,
+          };
+        });
+
+        setModuleProgressData(combined);
+        setModuleLoading(false);
+      });
+    });
+
+    moduleUnsubRef.current = () => {
+      if (timetableUnsub) timetableUnsub();
+      if (progressUnsub) progressUnsub();
+    };
+
+    return () => {
+      if (moduleUnsubRef.current) {
+        moduleUnsubRef.current();
+        moduleUnsubRef.current = null;
+      }
+    };
+  }, [activeTab, advisorDept, advisorJoiningYear]);
+
+  const renderModulesTab = () => {
+    const BAR_MAX_HEIGHT = 140;
+    const BAR_COLORS = ['#8e44ad', '#2980b9', '#27ae60', '#e67e22', '#e74c3c', '#16a085', '#f39c12', '#c0392b'];
+
+    if (moduleLoading) {
+      return (
+        <View style={styles.tabContent}>
+          <View style={styles.card}>
+            <View style={{ alignItems: 'center', paddingVertical: 30 }}>
+              <ActivityIndicator size="large" color="#8e44ad" />
+              <Text style={{ fontSize: 14, color: '#7f8c8d', marginTop: 12 }}>Syncing module coverage...</Text>
+            </View>
+          </View>
+        </View>
+      );
+    }
+
+    if (moduleProgressData.length === 0) {
+      return (
+        <View style={styles.tabContent}>
+          <View style={styles.card}>
+            <View style={{ alignItems: 'center', paddingVertical: 30 }}>
+              <Ionicons name="book-outline" size={48} color="#bdc3c7" />
+              <Text style={{ fontSize: 16, color: '#7f8c8d', marginTop: 12, fontWeight: '600' }}>
+                No Active Subjects
+              </Text>
+              <Text style={{ fontSize: 13, color: '#bdc3c7', marginTop: 4, textAlign: 'center' }}>
+                Subjects will appear here once they are added to the class timetable.
+              </Text>
+            </View>
+          </View>
+        </View>
+      );
+    }
+
+    const totalModules = moduleProgressData.length * 5;
+    const totalCompleted = moduleProgressData.reduce((sum, s) => sum + (s.completedCount || 0), 0);
+    const overallPct = totalModules > 0 ? Math.round((totalCompleted / totalModules) * 100) : 0;
+
+    return (
+      <View style={styles.tabContent}>
+        {/* Overall Summary */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Overall Coverage</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}>
+            <View style={{ flex: 1 }}>
+              <View style={{ height: 8, backgroundColor: '#ede7f6', borderRadius: 4, overflow: 'hidden' }}>
+                <View style={{ height: 8, backgroundColor: '#8e44ad', borderRadius: 4, width: `${overallPct}%` }} />
+              </View>
+            </View>
+            <Text style={{ fontSize: 16, fontWeight: '700', color: '#8e44ad', marginLeft: 12 }}>
+              {overallPct}%
+            </Text>
+          </View>
+          <Text style={{ fontSize: 12, color: '#95a5a6', marginTop: 6 }}>
+            {totalCompleted} of {totalModules} modules completed across {moduleProgressData.length} active subjects
+          </Text>
+        </View>
+
+        {/* Bar Chart */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Module Completion by Subject</Text>
+          <View style={{ flexDirection: 'row', marginTop: 16 }}>
+            <View style={{ width: 20, height: BAR_MAX_HEIGHT, justifyContent: 'space-between', alignItems: 'flex-end', marginRight: 6 }}>
+              {[5, 4, 3, 2, 1, 0].map(v => (
+                <Text key={v} style={{ fontSize: 10, color: '#95a5a6' }}>{v}</Text>
+              ))}
+            </View>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ alignItems: 'flex-end' }}>
+              {moduleProgressData.map((subject, idx) => {
+                const count = subject.completedCount || 0;
+                const barH = Math.max(4, (count / 5) * BAR_MAX_HEIGHT);
+                const color = BAR_COLORS[idx % BAR_COLORS.length];
+                const displayName = subject.subjectShortName || (subject.subjectName || '').substring(0, 6) || subject.id.substring(0, 6);
+                return (
+                  <View key={subject.id} style={{ alignItems: 'center', marginHorizontal: 6, width: 44 }}>
+                    <Text style={{ fontSize: 11, fontWeight: '700', color, marginBottom: 4 }}>{count}</Text>
+                    <View style={{ width: 30, height: barH, backgroundColor: color, borderRadius: 6, minHeight: 4 }} />
+                    <Text style={{ fontSize: 9, color: '#7f8c8d', marginTop: 6, textAlign: 'center' }} numberOfLines={1}>{displayName}</Text>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          </View>
+          <View style={{ height: 1, backgroundColor: '#ecf0f1', marginTop: 2, marginLeft: 26 }} />
+        </View>
+
+        {/* Subject Detail Cards */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Subject Details</Text>
+          {moduleProgressData.map((subject, idx) => {
+            const count = subject.completedCount || 0;
+            const pct = Math.round((count / 5) * 100);
+            return (
+              <View key={subject.id} style={{ paddingVertical: 12, borderBottomWidth: idx < moduleProgressData.length - 1 ? 1 : 0, borderBottomColor: '#f0f0f0' }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 14, fontWeight: '600', color: '#2c3e50' }}>{subject.subjectName || subject.id}</Text>
+                    {subject.subjectCode ? <Text style={{ fontSize: 11, color: '#9b59b6', marginTop: 1 }}>{subject.subjectCode}</Text> : null}
+                  </View>
+                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#8e44ad' }}>{count}/5</Text>
+                </View>
+                <View style={{ flexDirection: 'row', marginTop: 8 }}>
+                  {[1, 2, 3, 4, 5].map(m => {
+                    const done = subject[`module${m}`] === true;
+                    return (
+                      <View key={m} style={{ width: 28, height: 28, borderRadius: 6, backgroundColor: done ? '#8e44ad' : '#ede7f6', justifyContent: 'center', alignItems: 'center', marginRight: 6 }}>
+                        <Text style={{ fontSize: 10, fontWeight: '700', color: done ? '#fff' : '#bbb' }}>M{m}</Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      </View>
+    );
+  };
+
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
@@ -1057,6 +1190,7 @@ const StaffAdvisorScreen = () => {
               {[
                 { id: 'overview', label: 'Overview', icon: 'home', enabled: true },
                 { id: 'tasks', label: 'To-Do Management', icon: 'list', enabled: true },
+                { id: 'modules', label: 'Modules', icon: 'book', enabled: true },
                 { id: 'dueList', label: 'Due List', icon: 'card-outline', enabled: true }
               ].map(tab => (
                 <TouchableOpacity
@@ -1094,6 +1228,7 @@ const StaffAdvisorScreen = () => {
           <ScrollView contentContainerStyle={styles.scrollContent}>
             {activeTab === 'overview' && renderOverviewTab()}
             {activeTab === 'tasks' && renderTasksTab()}
+            {activeTab === 'modules' && renderModulesTab()}
           </ScrollView>
         </>
       )}
