@@ -1,0 +1,208 @@
+{
+  "documents": [
+    {
+      "name": "projects/classconnect-965ab/databases/(default)/documents/students/year4/departments/IT/students/student_27",
+      "fields": {
+        "updatedAt": {
+          "timestampValue": "2026-01-29T14:28:35.626Z"
+        },
+        "createdByFacultyId": {
+          "stringValue": "UCZ6FPgGRuZa52Ddrm394TZKMIS2"
+        },
+        "lastName": {
+          "stringValue": ""
+        },
+        "departmentId": {
+          "stringValue": "IT"
+        },
+        "firstName": {
+          "stringValue": "Krishnaprasad"
+        },
+        "phone": {
+          "stringValue": "9576948549"
+        },
+        "currentAcademicYear": {
+          "integerValue": "2026"
+        },
+        "crEmail": {
+          "stringValue": "krishnaprasad@gmail.com"
+        },
+        "isRepresentative": {
+          "booleanValue": true
+        },
+        "name": {
+          "stringValue": "Krishnaprasad"
+        },
+        "rollNo": {
+          "stringValue": "27"
+        },
+        "rollNumber": {
+          "stringValue": "27"
+        },
+        "email": {
+          "stringValue": "krishnaprasad@gmail.com"
+        },
+        "departmentName": {
+          "stringValue": "INFORMATION TECHNOLOGY"
+        },
+        "joiningYear": {
+          "integerValue": "2022"
+        },
+        "currentYear": {
+          "integerValue": "4"
+        },
+        "studentId": {
+          "stringValue": "student_27"
+        },
+        "departmentCode": {
+          "stringValue": "IT"
+        },
+        "collegeId": {
+          "stringValue": "c1D3WuYZOP2lmk8UI1Mb"
+        },
+        "year_level": {
+          "integerValue": "4"
+        },
+        "academic_year": {
+          "integerValue": "2023"
+        }
+      },
+      "createTime": "2026-01-29T14:26:15.225149Z",
+      "updateTime": "2026-01-29T15:08:41.661786Z"
+    },
+    {
+      "name": "projects/classconnect-965ab/databases/(default)/documents/students/year4/departments/IT/students/student_45",
+      "fields": {
+        "collegeId": {
+          "stringValue": "c1D3WuYZOP2lmk8UI1Mb"
+        },
+        "year_level": {
+          "integerValue": "4"
+        },
+        "academic_year": {
+          "integerValue": "2023"
+        },
+        "studentId": {
+          "stringValue": "student_45"
+        },
+        "currentYear": {
+          "integerValue": "4"
+        },
+        "departmentCode": {
+          "stringValue": "IT"
+        },
+        "rollNumber": {
+          "stringValue": "45"
+        },
+        "email": {
+          "stringValue": "jasir@gmail.com"
+        },
+        "joiningYear": {
+          "integerValue": "2022"
+        },
+        "departmentName": {
+          "stringValue": "INFORMATION TECHNOLOGY"
+        },
+        "rollNo": {
+          "stringValue": "45"
+        },
+        "name": {
+          "stringValue": "Jasir "
+        },
+        "firstName": {
+          "stringValue": "Jasir"
+        },
+        "phone": {
+          "stringValue": "9573945349"
+        },
+        "isRepresentative": {
+          "booleanValue": false
+        },
+        "currentAcademicYear": {
+          "integerValue": "2026"
+        },
+        "departmentId": {
+          "stringValue": "IT"
+        },
+        "updatedAt": {
+          "timestampValue": "2026-01-29T14:26:32.525Z"
+        },
+        "lastName": {
+          "stringValue": ""
+        },
+        "createdByFacultyId": {
+          "stringValue": "UCZ6FPgGRuZa52Ddrm394TZKMIS2"
+        }
+      },
+      "createTime": "2026-01-29T14:26:32.557421Z",
+      "updateTime": "2026-01-29T15:09:01.050659Z"
+    },
+    {
+      "name": "projects/classconnect-965ab/databases/(default)/documents/students/year4/departments/IT/students/student_60",
+      "fields": {
+        "departmentName": {
+          "stringValue": "INFORMATION TECHNOLOGY"
+        },
+        "joiningYear": {
+          "integerValue": "2022"
+        },
+        "email": {
+          "stringValue": "sreelakshmi@gmail.com"
+        },
+        "rollNumber": {
+          "stringValue": "60"
+        },
+        "name": {
+          "stringValue": "Sreelakshmi"
+        },
+        "rollNo": {
+          "stringValue": "60"
+        },
+        "academic_year": {
+          "integerValue": "2023"
+        },
+        "year_level": {
+          "integerValue": "4"
+        },
+        "collegeId": {
+          "stringValue": "c1D3WuYZOP2lmk8UI1Mb"
+        },
+        "departmentCode": {
+          "stringValue": "IT"
+        },
+        "currentYear": {
+          "integerValue": "4"
+        },
+        "studentId": {
+          "stringValue": "student_60"
+        },
+        "departmentId": {
+          "stringValue": "IT"
+        },
+        "createdByFacultyId": {
+          "stringValue": "UCZ6FPgGRuZa52Ddrm394TZKMIS2"
+        },
+        "lastName": {
+          "stringValue": ""
+        },
+        "updatedAt": {
+          "timestampValue": "2026-01-29T14:26:56.343Z"
+        },
+        "currentAcademicYear": {
+          "integerValue": "2026"
+        },
+        "isRepresentative": {
+          "booleanValue": false
+        },
+        "firstName": {
+          "stringValue": "Sreelakshmi"
+        },
+        "phone": {
+          "stringValue": "9549439464"
+        }
+      },
+      "createTime": "2026-01-29T14:26:56.381283Z",
+      "updateTime": "2026-01-29T15:09:14.010198Z"
+    }
+  ]
+}

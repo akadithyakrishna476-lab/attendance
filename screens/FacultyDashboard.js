@@ -93,12 +93,23 @@ const FacultyDashboard = () => {
   });
   const [showYearSelector, setShowYearSelector] = useState(false);
 
-  const YEARS = [
-    { id: '1', label: 'Year 1' },
-    { id: '2', label: 'Year 2' },
-    { id: '3', label: 'Year 3' },
-    { id: '4', label: 'Year 4' },
-  ];
+  const [availableYears, setAvailableYears] = useState([]);
+
+  useEffect(() => {
+    if (profileData.department) {
+      const yearsRef = collection(db, 'departments', profileData.department, 'years');
+      const unsub = onSnapshot(yearsRef, (snapshot) => {
+        const yrList = snapshot.docs.map(doc => ({
+          id: doc.id,
+          label: doc.data().name || doc.id.toUpperCase()
+        }));
+        // Sort by id (year1, year2...)
+        yrList.sort((a, b) => a.id.localeCompare(b.id));
+        setAvailableYears(yrList);
+      });
+      return unsub;
+    }
+  }, [profileData.department]);
 
   useEffect(() => {
     // Wait for auth to be ready and user to be authenticated
@@ -252,8 +263,8 @@ const FacultyDashboard = () => {
       router.push({
         pathname: '/attendance-management',
         params: {
-          dept: facultyData?.department || '',
-          year: facultyData?.advisorJoiningYear || 'all'
+          dept: profileData.department || '',
+          year: 'all'
         }
       });
       return;
@@ -355,7 +366,7 @@ const FacultyDashboard = () => {
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>Select Year</Text>
-            {YEARS.map(y => (
+            {availableYears.map(y => (
               <TouchableOpacity
                 key={y.id}
                 style={styles.modalOption}

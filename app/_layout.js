@@ -9,6 +9,9 @@ export default function RootLayout() {
       <Stack.Screen name="(tabs)" />
       <Stack.Screen name="faculty-task-assignment" />
       <Stack.Screen name="cr-task-assignment" />
+      <Stack.Screen name="rep-attendance-dashboard" />
+      <Stack.Screen name="rep-attendance-marking" />
+      <Stack.Screen name="attendance-management" />
     </Stack>
   );
 }

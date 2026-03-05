@@ -378,7 +378,7 @@ const CRDashboard = () => {
   };
 
   const menuItems = [
-    { title: 'Attendance', icon: 'checkbox', color: '#2f6f44', screen: '/mark-attendance', description: 'Mark attendance' },
+    { title: 'Attendance', icon: 'checkbox', color: '#2f6f44', screen: '/rep-attendance-dashboard', description: 'Mark attendance' },
     { title: 'Timetable', icon: 'calendar', color: '#5b3f72', screen: '/timetable', description: 'View class schedule' },
     { title: 'Announcements', icon: 'megaphone', color: '#b56a2b', screen: { pathname: '/send-announcement', params: { mode: 'view' } }, description: 'View announcements' },
     { title: 'To-Do List', icon: 'checkmark-circle', color: '#16a085', screen: '/todo-list', description: 'Manage tasks' },

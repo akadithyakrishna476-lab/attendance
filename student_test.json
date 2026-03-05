@@ -1,0 +1,46 @@
+{
+  "name": "projects/classconnect-965ab/databases/(default)/documents/colleges/xOua3jj4Q41GJaGcsZqy/departments/9U3SV3Er5dodTSktx0UK/years/year1/students/student_1",
+  "fields": {
+    "rollNo": {
+      "stringValue": "1"
+    },
+    "rollNumber": {
+      "stringValue": "1"
+    },
+    "name": {
+      "stringValue": "Ashna"
+    },
+    "firstName": {
+      "stringValue": "Ashna"
+    },
+    "lastName": {
+      "stringValue": ""
+    },
+    "email": {
+      "stringValue": "sojajayaprakasan2004@gmail.com"
+    },
+    "phone": {
+      "stringValue": "974638003"
+    },
+    "year": {
+      "stringValue": "year1"
+    },
+    "role": {
+      "stringValue": "STUDENT"
+    },
+    "isClassRepresentative": {
+      "booleanValue": false
+    },
+    "active": {
+      "booleanValue": true
+    },
+    "createdAt": {
+      "stringValue": "2026-01-08T18:12:53.264Z"
+    },
+    "updatedAt": {
+      "stringValue": "2026-01-08T18:12:53.264Z"
+    }
+  },
+  "createTime": "2026-01-08T17:01:49.747481Z",
+  "updateTime": "2026-01-08T18:12:55.560024Z"
+}

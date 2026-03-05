@@ -4,12 +4,12 @@ import { signOut } from 'firebase/auth';
 import { collection, collectionGroup, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { useCallback, useState } from 'react';
 import {
-  ActivityIndicator,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View
+    ActivityIndicator,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TouchableOpacity,
+    View
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth, db } from '../firebase/firebaseConfig';
@@ -236,6 +236,15 @@ const RepDashboard = () => {
                 key={item.id}
                 style={styles.card}
                 activeOpacity={0.7}
+                onPress={() => {
+                  if (item.id === '1') {
+                    // Mark Attendance - Navigate to new Attendance Dashboard
+                    router.push('/rep-attendance-dashboard');
+                  } else if (item.id === '2') {
+                    // View Announcements
+                    router.push('/send-announcement');
+                  }
+                }}
               >
                 <View style={styles.cardContent}>
                   <Text style={styles.cardIcon}>{item.icon}</Text>

@@ -1,0 +1,124 @@
+[
+  {
+    "document": {
+      "name": "projects/classconnect-965ab/databases/(default)/documents/colleges/xOua3jj4Q41GJaGcsZqy/departments/9U3SV3Er5dodTSktx0UK/years/year1/students/student_1",
+      "fields": {
+        "rollNo": {
+          "stringValue": "1"
+        },
+        "rollNumber": {
+          "stringValue": "1"
+        },
+        "name": {
+          "stringValue": "Ashna"
+        },
+        "firstName": {
+          "stringValue": "Ashna"
+        },
+        "lastName": {
+          "stringValue": ""
+        },
+        "email": {
+          "stringValue": "sojajayaprakasan2004@gmail.com"
+        },
+        "phone": {
+          "stringValue": "974638003"
+        },
+        "year": {
+          "stringValue": "year1"
+        },
+        "role": {
+          "stringValue": "STUDENT"
+        },
+        "isClassRepresentative": {
+          "booleanValue": false
+        },
+        "active": {
+          "booleanValue": true
+        },
+        "createdAt": {
+          "stringValue": "2026-01-08T18:12:53.264Z"
+        },
+        "updatedAt": {
+          "stringValue": "2026-01-08T18:12:53.264Z"
+        }
+      },
+      "createTime": "2026-01-08T17:01:49.747481Z",
+      "updateTime": "2026-01-08T18:12:55.560024Z"
+    },
+    "readTime": "2026-02-28T19:46:47.447791Z"
+  },
+  {
+    "document": {
+      "name": "projects/classconnect-965ab/databases/(default)/documents/students/year3/departments/IT/students/student_55",
+      "fields": {
+        "departmentName": {
+          "stringValue": "INFORMATION TECHNOLOGY"
+        },
+        "createdByFacultyId": {
+          "stringValue": "UCZ6FPgGRuZa52Ddrm394TZKMIS2"
+        },
+        "lastName": {
+          "stringValue": ""
+        },
+        "departmentCode": {
+          "stringValue": "IT"
+        },
+        "departmentId": {
+          "stringValue": "IT"
+        },
+        "rollNo": {
+          "stringValue": "55"
+        },
+        "currentYear": {
+          "integerValue": "3"
+        },
+        "year_level": {
+          "integerValue": "3"
+        },
+        "studentId": {
+          "stringValue": "student_55"
+        },
+        "firstName": {
+          "stringValue": "Soja"
+        },
+        "academic_year": {
+          "integerValue": "2024"
+        },
+        "currentAcademicYear": {
+          "integerValue": "2026"
+        },
+        "phone": {
+          "stringValue": "8156809490"
+        },
+        "collegeId": {
+          "stringValue": "c1D3WuYZOP2lmk8UI1Mb"
+        },
+        "name": {
+          "stringValue": "Soja"
+        },
+        "rollNumber": {
+          "stringValue": "55"
+        },
+        "email": {
+          "stringValue": "sojajayaprakasan2004@gmail.com"
+        },
+        "crEmail": {
+          "stringValue": "sojajayaprakasan2004@gmail.com"
+        },
+        "joiningYear": {
+          "integerValue": "2023"
+        },
+        "isRepresentative": {
+          "booleanValue": true
+        },
+        "updatedAt": {
+          "timestampValue": "2026-01-30T09:30:13.680Z"
+        }
+      },
+      "createTime": "2026-01-29T14:25:04.088690Z",
+      "updateTime": "2026-01-30T09:30:13.691814Z"
+    },
+    "readTime": "2026-02-28T19:46:47.447791Z"
+  }
+]
